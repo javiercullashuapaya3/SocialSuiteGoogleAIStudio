@@ -15,7 +15,14 @@ import {
   PriorityLevel,
   DIMENSION_CATEGORIES,
   DimensionCategory,
+  MetaPostCommentDistribution,
 } from '../types';
+import {
+  classifyMetaPost,
+  distributionRowsToDetailed,
+  normalizeCategoryLabel,
+  normalizeDimensionName,
+} from '../utils/postClassification';
 
 export const META_API_VERSION = 'v22.0';
 export const META_BASE_URL = `https://graph.facebook.com/${META_API_VERSION}`;
@@ -2518,109 +2525,370 @@ export async function syncCompany(
 }
 
 /**
- * Obtener listado de posts para la UI desde Supabase filtrado estrictamente por client_id
+ * Consulta la tabla public.companies para enriquecer publicaciones con nombre y logo de empresa.
  */
-export async function fetchCompanyPosts(clientId: number, _pageId?: string | number): Promise<MetaPost[]> {
+async function fetchCompaniesLookup(): Promise<
+  Map<number, { client_id: number; name: string; logo?: string; meta_page_id?: string }>
+> {
+  const map = new Map<number, { client_id: number; name: string; logo?: string; meta_page_id?: string }>();
   try {
-    const { data: postsData, error } = await supabase
+    const { data, error } = await supabase.from('companies').select('id, name, logo, meta_page_id');
+    if (!error && data) {
+      data.forEach((row: any) => {
+        const entry = {
+          client_id: Number(row.id),
+          name: row.name || `Empresa ${row.id}`,
+          logo: row.logo || '',
+          meta_page_id: row.meta_page_id ? String(row.meta_page_id) : '',
+        };
+        if (!isNaN(entry.client_id)) {
+          map.set(entry.client_id, entry);
+        }
+      });
+    }
+  } catch (err) {
+    console.warn('No se pudo consultar companies para cruce:', err);
+  }
+  return map;
+}
+
+/**
+ * Consulta el último registro de public.sync_process_logs por client_id (o global).
+ */
+export async function fetchLatestSyncProcessLogsMap(
+  clientId?: number | 'all'
+): Promise<Map<number, ActiveSyncProcess>> {
+  const map = new Map<number, ActiveSyncProcess>();
+  try {
+    let query = supabase
+      .from('sync_process_logs')
+      .select('*')
+      .order('started_at', { ascending: false })
+      .limit(clientId && clientId !== 'all' ? 10 : 100);
+
+    if (clientId && clientId !== 'all') {
+      query = query.eq('client_id', Number(clientId));
+    }
+
+    const { data, error } = await query;
+    if (!error && data) {
+      (data as ActiveSyncProcess[]).forEach((row) => {
+        const cid = Number(row.client_id);
+        if (!isNaN(cid) && !map.has(cid)) {
+          map.set(cid, row);
+        }
+      });
+    }
+  } catch (err) {
+    console.warn('No se pudo consultar sync_process_logs:', err);
+  }
+  return map;
+}
+
+/**
+ * Devuelve el último registro de public.sync_process_logs para un client_id específico (o el más reciente global si 'all').
+ */
+export async function fetchLatestSyncProcessLog(
+  clientId: number | 'all'
+): Promise<ActiveSyncProcess | null> {
+  try {
+    let query = supabase
+      .from('sync_process_logs')
+      .select('*')
+      .order('started_at', { ascending: false })
+      .limit(1);
+
+    if (clientId !== 'all') {
+      query = query.eq('client_id', Number(clientId));
+    }
+
+    const { data, error } = await query.maybeSingle();
+    if (error) {
+      console.warn('Error consultando último registro en sync_process_logs:', error);
+      return null;
+    }
+    return (data as ActiveSyncProcess) || null;
+  } catch (err) {
+    console.warn('Excepción consultando último registro en sync_process_logs:', err);
+    return null;
+  }
+}
+
+/**
+ * Consulta las filas relacionales de public.meta_post_comment_distribution para un post.
+ */
+export async function fetchPostDistribution(
+  clientId: number,
+  postId: string | number
+): Promise<MetaPostCommentDistribution[]> {
+  try {
+    const numericId = Number(postId);
+    let query = supabase
+      .from('meta_post_comment_distribution')
+      .select('*')
+      .eq('client_id', Number(clientId))
+      .order('dimension', { ascending: true })
+      .order('sort_order', { ascending: true });
+
+    if (!isNaN(numericId) && numericId > 0) {
+      query = query.eq('post_id', numericId);
+    } else {
+      query = query.eq('post_id', postId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      console.warn('Error consultando meta_post_comment_distribution:', error);
+      return [];
+    }
+    return (data || []) as MetaPostCommentDistribution[];
+  } catch (err) {
+    console.warn('Excepción consultando meta_post_comment_distribution:', err);
+    return [];
+  }
+}
+
+/**
+ * Helper interno para agrupar clasificaciones desde filas de comentarios.
+ */
+function buildDetailedFromComments(postComments: any[]): {
+  hasAnyClassification: boolean;
+  detailed: {
+    sentimiento: Record<string, number>;
+    interes: Record<string, number>;
+    prioridad: Record<string, number>;
+  };
+  sentiments: Set<string>;
+  interests: Set<string>;
+  priorities: Set<string>;
+} {
+  const countsSentimiento: Record<string, number> = {
+    'MUY NEGATIVO': 0,
+    'NEGATIVO': 0,
+    'NEUTRO': 0,
+    'POSITIVO': 0,
+    'MUY POSITIVO': 0,
+  };
+  const countsInteres: Record<string, number> = {
+    'MUY BAJO': 0,
+    'BAJO': 0,
+    'MEDIO': 0,
+    'ALTO': 0,
+    'MUY ALTO': 0,
+  };
+  const countsPrioridad: Record<string, number> = {
+    'MUY BAJA': 0,
+    'BAJA': 0,
+    'MEDIA': 0,
+    'ALTA': 0,
+    'MUY ALTA': 0,
+  };
+  const sentiments = new Set<string>();
+  const interests = new Set<string>();
+  const priorities = new Set<string>();
+
+  let hasAnyClassification = false;
+  postComments.forEach((c) => {
+    if (c.sentiment_level) {
+      hasAnyClassification = true;
+      const norm = normalizeCategoryLabel('SENTIMIENTO', c.sentiment_level);
+      countsSentimiento[norm] = (countsSentimiento[norm] || 0) + 1;
+      sentiments.add(norm);
+    }
+    if (c.interest_level) {
+      const norm = normalizeCategoryLabel('INTERES', c.interest_level);
+      countsInteres[norm] = (countsInteres[norm] || 0) + 1;
+      interests.add(norm);
+    }
+    if (c.priority_level) {
+      const norm = normalizeCategoryLabel('PRIORIDAD', c.priority_level);
+      countsPrioridad[norm] = (countsPrioridad[norm] || 0) + 1;
+      priorities.add(norm);
+    }
+  });
+
+  return {
+    hasAnyClassification,
+    detailed: {
+      sentimiento: countsSentimiento,
+      interes: countsInteres,
+      prioridad: countsPrioridad,
+    },
+    sentiments,
+    interests,
+    priorities,
+  };
+}
+
+/**
+ * Helper para consultar una tabla por lotes de post_id evitando límites de URL en PostgREST.
+ */
+async function fetchByPostIdsChunked<T = any>(
+  table: string,
+  selectCols: string,
+  postIds: any[],
+  clientId?: number | 'all'
+): Promise<T[]> {
+  if (postIds.length === 0) return [];
+  const CHUNK_SIZE = 120;
+  const results: T[] = [];
+  for (let i = 0; i < postIds.length; i += CHUNK_SIZE) {
+    const chunk = postIds.slice(i, i + CHUNK_SIZE);
+    let query = supabase.from(table).select(selectCols).in('post_id', chunk);
+    if (clientId && clientId !== 'all') {
+      query = query.eq('client_id', Number(clientId));
+    }
+    const { data, error } = await query;
+    if (!error && data) {
+      results.push(...(data as T[]));
+    }
+  }
+  return results;
+}
+
+/**
+ * Obtener listado de posts y anuncios partiendo de public.meta_posts y cruzando con:
+ * - public.meta_comments
+ * - public.meta_post_comment_distribution
+ * - public.companies
+ * - public.sync_process_logs
+ */
+export async function fetchCompanyPosts(
+  clientId: number | 'all',
+  _pageId?: string | number
+): Promise<MetaPost[]> {
+  try {
+    let postsQuery = supabase
       .from('meta_posts')
       .select('*')
-      .eq('client_id', clientId)
       .order('created_time', { ascending: false });
 
-    if (!error && postsData && postsData.length > 0) {
-      // Obtener todos los comentarios con sus clasificaciones exclusivamente para este client_id
-      const postIds = postsData.map((p) => p.id);
-      const { data: commentsData } = await supabase
-        .from('meta_comments')
-        .select('post_id, sentiment_level, interest_level, priority_level')
-        .eq('client_id', clientId)
-        .in('post_id', postIds);
+    if (clientId !== 'all') {
+      postsQuery = postsQuery.eq('client_id', Number(clientId));
+    }
 
-      const commentsByPost = new Map<any, any[]>();
-      if (commentsData) {
-        commentsData.forEach((c) => {
-          const arr = commentsByPost.get(c.post_id) || [];
-          arr.push(c);
-          commentsByPost.set(c.post_id, arr);
-        });
+    const [postsRes, companiesMap, syncLogsMap] = await Promise.all([
+      postsQuery,
+      fetchCompaniesLookup(),
+      fetchLatestSyncProcessLogsMap(clientId),
+    ]);
+
+    const postsData = postsRes.data;
+    const error = postsRes.error;
+
+    if (!error && postsData) {
+      if (postsData.length === 0) {
+        return [];
       }
 
-      return postsData.map((p) => {
-        const postComments = commentsByPost.get(p.id) || [];
+      const postIds = postsData.map((p: any) => p.id).filter((id: any) => id !== null && id !== undefined);
+
+      // Cruce paralelo con meta_comments y meta_post_comment_distribution
+      const [commentsData, distributionData] = await Promise.all([
+        fetchByPostIdsChunked<any>(
+          'meta_comments',
+          'post_id, client_id, sentiment_level, interest_level, priority_level, analysis_updated_at',
+          postIds,
+          clientId
+        ),
+        fetchByPostIdsChunked<MetaPostCommentDistribution>(
+          'meta_post_comment_distribution',
+          '*',
+          postIds,
+          clientId
+        ),
+      ]);
+
+      const commentsByPost = new Map<string, any[]>();
+      commentsData.forEach((c) => {
+        const key = String(c.post_id);
+        const arr = commentsByPost.get(key) || [];
+        arr.push(c);
+        commentsByPost.set(key, arr);
+      });
+
+      const distByPost = new Map<string, MetaPostCommentDistribution[]>();
+      distributionData.forEach((d) => {
+        const key = String(d.post_id);
+        const arr = distByPost.get(key) || [];
+        arr.push(d);
+        distByPost.set(key, arr);
+      });
+
+      // Conjunto de IDs de publicaciones orgánicas para detectar anuncios promocionados
+      const organicPostIds = new Set<string>();
+      postsData.forEach((p: any) => {
+        const initialClass = classifyMetaPost(p);
+        if (initialClass.kind === 'organic' && p.meta_post_id) {
+          organicPostIds.add(String(p.meta_post_id).trim());
+        }
+      });
+
+      return postsData.map((p: any) => {
+        const key = String(p.id);
+        const postComments = commentsByPost.get(key) || [];
+        const distRows = (distByPost.get(key) || []).sort((a, b) => {
+          const dimCmp = String(a.dimension).localeCompare(String(b.dimension));
+          if (dimCmp !== 0) return dimCmp;
+          return Number(a.sort_order ?? 0) - Number(b.sort_order ?? 0);
+        });
+
+        const commentAgg = buildDetailedFromComments(postComments);
         const realCount = postComments.length > 0 ? postComments.length : (p.comments_count || 0);
 
-        // Si meta_comments tiene clasificaciones analizadas, agregarlas para sincronía viva con BD
-        let detailed = p.raw_data?.detailed_distribution;
-        if (postComments.length > 0) {
-          const countsSentimiento: Record<string, number> = {
-            'MUY NEGATIVO': 0,
-            'NEGATIVO': 0,
-            'NEUTRO': 0,
-            'POSITIVO': 0,
-            'MUY POSITIVO': 0,
-          };
-          const countsInteres: Record<string, number> = {
-            'MUY BAJO': 0,
-            'BAJO': 0,
-            'MEDIO': 0,
-            'ALTO': 0,
-            'MUY ALTO': 0,
-          };
-          const countsPrioridad: Record<string, number> = {
-            'MUY BAJA': 0,
-            'BAJA': 0,
-            'MEDIA': 0,
-            'ALTA': 0,
-            'MUY ALTA': 0,
-          };
+        // Construir sets de niveles presentes cruzando meta_comments + meta_post_comment_distribution
+        const sentiments = new Set<string>(commentAgg.sentiments);
+        const interests = new Set<string>(commentAgg.interests);
+        const priorities = new Set<string>(commentAgg.priorities);
 
-          let hasAnyClassification = false;
-          postComments.forEach((c) => {
-            if (c.sentiment_level) {
-              hasAnyClassification = true;
-              const s = String(c.sentiment_level).toUpperCase().trim();
-              if (s.includes('MUY POS') || s.includes('MUY_POS')) countsSentimiento['MUY POSITIVO']++;
-              else if (s.includes('MUY NEG') || s.includes('MUY_NEG')) countsSentimiento['MUY NEGATIVO']++;
-              else if (s.includes('POS')) countsSentimiento['POSITIVO']++;
-              else if (s.includes('NEG')) countsSentimiento['NEGATIVO']++;
-              else countsSentimiento['NEUTRO']++;
+        let detailed = p.raw_data?.detailed_distribution;
+        let latestDistAnalysis: string | null = p.analysis_updated_at || null;
+
+        if (distRows.length > 0) {
+          detailed = distributionRowsToDetailed(distRows);
+          distRows.forEach((row) => {
+            if (Number(row.comment_count || 0) > 0) {
+              const dim = normalizeDimensionName(row.dimension);
+              const norm = normalizeCategoryLabel(dim, row.category);
+              if (dim === 'SENTIMIENTO') sentiments.add(norm);
+              else if (dim === 'INTERES') interests.add(norm);
+              else priorities.add(norm);
             }
-            if (c.interest_level) {
-              const i = String(c.interest_level).toUpperCase().trim();
-              if (i.includes('MUY ALT') || i.includes('MUY_ALT')) countsInteres['MUY ALTO']++;
-              else if (i.includes('ALT')) countsInteres['ALTO']++;
-              else if (i.includes('MED')) countsInteres['MEDIO']++;
-              else if (i.includes('BAJ') && !i.includes('MUY')) countsInteres['BAJO']++;
-              else countsInteres['MUY BAJO']++;
-            }
-            if (c.priority_level) {
-              const pr = String(c.priority_level).toUpperCase().trim();
-              if (pr.includes('MUY ALT') || pr.includes('MUY_ALT')) countsPrioridad['MUY ALTA']++;
-              else if (pr.includes('ALT')) countsPrioridad['ALTA']++;
-              else if (pr.includes('MED')) countsPrioridad['MEDIA']++;
-              else if (pr.includes('BAJ') && !pr.includes('MUY')) countsPrioridad['BAJA']++;
-              else countsPrioridad['MUY BAJA']++;
+            if (
+              row.analysis_updated_at &&
+              (!latestDistAnalysis || new Date(row.analysis_updated_at) > new Date(latestDistAnalysis))
+            ) {
+              latestDistAnalysis = row.analysis_updated_at;
             }
           });
-
-          if (hasAnyClassification) {
-            detailed = {
-              sentimiento: countsSentimiento,
-              interes: countsInteres,
-              prioridad: countsPrioridad,
-            };
-          }
+        } else if (commentAgg.hasAnyClassification) {
+          detailed = commentAgg.detailed;
         }
+
+        const classification = classifyMetaPost(p, organicPostIds);
+        const companyInfo = companiesMap.get(Number(p.client_id));
+        const syncLog = syncLogsMap.get(Number(p.client_id)) || null;
 
         return {
           ...p,
+          source_type: p.source_type ?? p.raw_data?.source_type ?? classification.sourceType,
           comments_count: realCount,
+          analysis_updated_at: latestDistAnalysis || p.analysis_updated_at || null,
+          content_kind: classification.kind,
+          is_promoted: classification.isPromoted,
+          classification,
+          company_name: companyInfo?.name || `Cliente #${p.client_id}`,
+          company_logo: companyInfo?.logo || '',
+          distribution_rows: distRows,
+          matched_sentiments: Array.from(sentiments),
+          matched_interests: Array.from(interests),
+          matched_priorities: Array.from(priorities),
+          last_sync_log: syncLog,
           raw_data: {
             ...(p.raw_data || {}),
             ...(detailed ? { detailed_distribution: detailed } : {}),
           },
-        };
+        } as MetaPost;
       });
     }
   } catch (err) {
@@ -2628,16 +2896,23 @@ export async function fetchCompanyPosts(clientId: number, _pageId?: string | num
   }
 
   // Fallback local estrictamente aislado por clientId
-  const clientPosts = inMemoryPosts.filter((p) => p.client_id === clientId);
-  return clientPosts.map((p) => ({
-    ...p,
-    comments_count: inMemoryComments.filter((c) => c.client_id === clientId && c.post_id === p.id).length,
-  }));
+  const clientPosts =
+    clientId === 'all' ? inMemoryPosts : inMemoryPosts.filter((p) => p.client_id === Number(clientId));
+  return clientPosts.map((p) => {
+    const classification = classifyMetaPost(p);
+    return {
+      ...p,
+      content_kind: classification.kind,
+      is_promoted: classification.isPromoted,
+      classification,
+      comments_count: inMemoryComments.filter((c) => c.client_id === p.client_id && c.post_id === p.id).length,
+    };
+  });
 }
 
 /**
  * Obtener y refrescar un post específico directamente desde la Base de Datos (PostgreSQL/Supabase)
- * consultando meta_posts y meta_comments sin invocar a Meta ni a la IA.
+ * consultando meta_posts, meta_comments, meta_post_comment_distribution, companies y sync_process_logs.
  */
 export async function fetchSinglePostFromDb(
   clientId: number,
@@ -2681,92 +2956,72 @@ export async function fetchSinglePostFromDb(
     }
 
     if (postData) {
-      // Consultar comentarios asociados a este post en meta_comments
-      const targetIds: any[] = [postData.id];
-      if (postData.meta_post_id) {
-        targetIds.push(postData.meta_post_id);
-      }
+      const [commentsRes, distRows, companiesMap, syncLog] = await Promise.all([
+        supabase
+          .from('meta_comments')
+          .select('post_id, sentiment_level, interest_level, priority_level, analysis_updated_at')
+          .eq('client_id', clientId)
+          .eq('post_id', postData.id),
+        fetchPostDistribution(clientId, postData.id),
+        fetchCompaniesLookup(),
+        fetchLatestSyncProcessLog(clientId),
+      ]);
 
-      const { data: commentsData } = await supabase
-        .from('meta_comments')
-        .select('post_id, sentiment_level, interest_level, priority_level')
-        .eq('client_id', clientId)
-        .in('post_id', targetIds);
-
-      const postComments = commentsData || [];
+      const postComments = commentsRes.data || [];
+      const commentAgg = buildDetailedFromComments(postComments);
       const realCount = postComments.length > 0 ? postComments.length : (postData.comments_count || 0);
 
-      // Si meta_comments tiene clasificaciones analizadas en BD, agregarlas para sincronía viva
-      let detailed = postData.raw_data?.detailed_distribution;
-      if (postComments.length > 0) {
-        const countsSentimiento: Record<string, number> = {
-          'MUY NEGATIVO': 0,
-          'NEGATIVO': 0,
-          'NEUTRO': 0,
-          'POSITIVO': 0,
-          'MUY POSITIVO': 0,
-        };
-        const countsInteres: Record<string, number> = {
-          'MUY BAJO': 0,
-          'BAJO': 0,
-          'MEDIO': 0,
-          'ALTO': 0,
-          'MUY ALTO': 0,
-        };
-        const countsPrioridad: Record<string, number> = {
-          'MUY BAJA': 0,
-          'BAJA': 0,
-          'MEDIA': 0,
-          'ALTA': 0,
-          'MUY ALTA': 0,
-        };
+      const sentiments = new Set<string>(commentAgg.sentiments);
+      const interests = new Set<string>(commentAgg.interests);
+      const priorities = new Set<string>(commentAgg.priorities);
 
-        let hasAnyClassification = false;
-        postComments.forEach((c) => {
-          if (c.sentiment_level) {
-            hasAnyClassification = true;
-            const s = String(c.sentiment_level).toUpperCase().trim();
-            if (s.includes('MUY POS') || s.includes('MUY_POS')) countsSentimiento['MUY POSITIVO']++;
-            else if (s.includes('MUY NEG') || s.includes('MUY_NEG')) countsSentimiento['MUY NEGATIVO']++;
-            else if (s.includes('POS')) countsSentimiento['POSITIVO']++;
-            else if (s.includes('NEG')) countsSentimiento['NEGATIVO']++;
-            else countsSentimiento['NEUTRO']++;
+      let detailed = postData.raw_data?.detailed_distribution;
+      let latestDistAnalysis: string | null = postData.analysis_updated_at || null;
+
+      if (distRows.length > 0) {
+        detailed = distributionRowsToDetailed(distRows);
+        distRows.forEach((row) => {
+          if (Number(row.comment_count || 0) > 0) {
+            const dim = normalizeDimensionName(row.dimension);
+            const norm = normalizeCategoryLabel(dim, row.category);
+            if (dim === 'SENTIMIENTO') sentiments.add(norm);
+            else if (dim === 'INTERES') interests.add(norm);
+            else priorities.add(norm);
           }
-          if (c.interest_level) {
-            const i = String(c.interest_level).toUpperCase().trim();
-            if (i.includes('MUY ALT') || i.includes('MUY_ALT')) countsInteres['MUY ALTO']++;
-            else if (i.includes('ALT')) countsInteres['ALTO']++;
-            else if (i.includes('MED')) countsInteres['MEDIO']++;
-            else if (i.includes('BAJ') && !i.includes('MUY')) countsInteres['BAJO']++;
-            else countsInteres['MUY BAJO']++;
-          }
-          if (c.priority_level) {
-            const pr = String(c.priority_level).toUpperCase().trim();
-            if (pr.includes('MUY ALT') || pr.includes('MUY_ALT')) countsPrioridad['MUY ALTA']++;
-            else if (pr.includes('ALT')) countsPrioridad['ALTA']++;
-            else if (pr.includes('MED')) countsPrioridad['MEDIA']++;
-            else if (pr.includes('BAJ') && !pr.includes('MUY')) countsPrioridad['BAJA']++;
-            else countsPrioridad['MUY BAJA']++;
+          if (
+            row.analysis_updated_at &&
+            (!latestDistAnalysis || new Date(row.analysis_updated_at) > new Date(latestDistAnalysis))
+          ) {
+            latestDistAnalysis = row.analysis_updated_at;
           }
         });
-
-        if (hasAnyClassification) {
-          detailed = {
-            sentimiento: countsSentimiento,
-            interes: countsInteres,
-            prioridad: countsPrioridad,
-          };
-        }
+      } else if (commentAgg.hasAnyClassification) {
+        detailed = commentAgg.detailed;
       }
+
+      const classification = classifyMetaPost(postData);
+      const companyInfo = companiesMap.get(Number(postData.client_id));
 
       return {
         ...postData,
+        source_type: postData.source_type ?? postData.raw_data?.source_type ?? classification.sourceType,
         comments_count: realCount,
+        analysis_updated_at: latestDistAnalysis || postData.analysis_updated_at || null,
+        content_kind: classification.kind,
+        is_promoted: classification.isPromoted,
+        classification,
+        company_name: companyInfo?.name || `Cliente #${postData.client_id}`,
+        company_logo: companyInfo?.logo || '',
+        distribution_rows: distRows,
+        matched_sentiments: Array.from(sentiments),
+        matched_interests: Array.from(interests),
+        matched_priorities: Array.from(priorities),
+        last_sync_log: syncLog,
         raw_data: {
           ...(postData.raw_data || {}),
           ...(detailed ? { detailed_distribution: detailed } : {}),
         },
-      };
+      } as MetaPost;
     }
   } catch (err) {
     console.warn('Error leyendo post individual desde BD:', err);
@@ -2782,8 +3037,12 @@ export async function fetchSinglePostFromDb(
     const localComments = inMemoryComments.filter(
       (c) => c.client_id === clientId && (c.post_id === local.id || String(c.post_id) === String(local.meta_post_id))
     );
+    const classification = classifyMetaPost(local);
     return {
       ...local,
+      content_kind: classification.kind,
+      is_promoted: classification.isPromoted,
+      classification,
       comments_count: localComments.length > 0 ? localComments.length : (local.comments_count || 0),
     };
   }

@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { MetaPost, MetaPageInfo } from '../types';
-import { MessageSquare, ExternalLink, Calendar, Clock, Sparkles, BarChart2, Database, BadgeCheck } from 'lucide-react';
+import { MessageSquare, ExternalLink, Calendar, Clock, Sparkles, BarChart2, Database, BadgeCheck, Megaphone, FileText, TrendingUp, Building2 } from 'lucide-react';
 import { isGenericPlaceholderName } from '../services/metaSyncService';
+import { getPostClassification } from '../utils/postClassification';
 
 interface PostCardProps {
   post: MetaPost;
@@ -12,6 +13,7 @@ interface PostCardProps {
   isRefreshingDb?: boolean;
   pageInfo?: MetaPageInfo | null;
   companyName?: string;
+  showCompanyBadge?: boolean;
   onAnalyzeAi?: (post: MetaPost) => void;
   isAnalyzingAi?: boolean;
   onSyncComments?: (post: MetaPost) => void;
@@ -29,12 +31,16 @@ export const PostCard: React.FC<PostCardProps> = ({
   isRefreshingDb = false,
   pageInfo,
   companyName,
+  showCompanyBadge = false,
   onAnalyzeAi,
   isAnalyzingAi = false,
   onSyncComments,
   isSyncingComments = false,
 }) => {
   const [activeDimension, setActiveDimension] = useState<DimensionKey>('SENTIMIENTO');
+  const classification = getPostClassification(post);
+  const isAd = classification.kind === 'ad';
+  const isPromoted = classification.isPromoted;
 
   const attachment = post.raw_data?.attachments?.data?.[0];
   const imageUrl = attachment?.media?.image?.src;
@@ -342,7 +348,11 @@ export const PostCard: React.FC<PostCardProps> = ({
   return (
     <div
       id={`post-card-${post.meta_post_id}`}
-      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs hover:border-[#21B6EA] hover:shadow-md transition-all duration-200 flex flex-col justify-between"
+      className={`bg-white rounded-2xl border overflow-hidden shadow-2xs hover:shadow-md transition-all duration-200 flex flex-col justify-between ${
+        isAd
+          ? 'border-[#21B6EA]/50 hover:border-[#0B0F19]'
+          : 'border-slate-200 hover:border-[#21B6EA]'
+      }`}
     >
       <div>
         {/* Attachment preview if image exists */}
@@ -355,6 +365,25 @@ export const PostCard: React.FC<PostCardProps> = ({
               className="w-full h-full object-cover"
               loading="lazy"
             />
+            <div className="absolute top-2.5 left-2.5 flex items-center gap-1.5">
+              {isAd ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#0B0F19]/90 text-[#21B6EA] backdrop-blur-xs uppercase tracking-wider border border-[#21B6EA]/40">
+                  <Megaphone className="w-3 h-3" />
+                  Anuncio
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/90 text-[#0B0F19] backdrop-blur-xs uppercase tracking-wider border border-slate-200">
+                  <FileText className="w-3 h-3 text-emerald-600" />
+                  Post
+                </span>
+              )}
+              {isPromoted && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-400 text-[#0B0F19] backdrop-blur-xs uppercase tracking-wider shadow-xs">
+                  <TrendingUp className="w-3 h-3" />
+                  Promocionado
+                </span>
+              )}
+            </div>
             {attachment?.type && (
               <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#0B0F19]/80 text-white backdrop-blur-xs uppercase tracking-wider">
                 {attachment.type}
@@ -430,23 +459,48 @@ export const PostCard: React.FC<PostCardProps> = ({
             );
           })()}
 
-          {/* Metadatos limpios de estado IA (sin exceso de píldoras) */}
-          {(hasAnyAiData || isRecentlyUpdated()) && (
-            <div className="flex items-center gap-2 text-[11px] font-semibold mb-2">
-              {hasAnyAiData && (
-                <span className="inline-flex items-center gap-1 text-[#0369A1]">
-                  <Sparkles className="w-3 h-3 text-[#21B6EA]" />
-                  <span>Analizado con IA</span>
+          {/* Clasificación Post / Anuncio / Promocionado y estado IA */}
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold mb-2">
+            {!imageUrl && (
+              isAd ? (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#0B0F19] text-[#21B6EA] uppercase tracking-wider">
+                  <Megaphone className="w-3 h-3" />
+                  Anuncio
                 </span>
-              )}
-              {hasAnyAiData && isRecentlyUpdated() && (
-                <span className="text-slate-300" aria-hidden="true">·</span>
-              )}
-              {isRecentlyUpdated() && (
-                <span className="text-amber-700">Modificado</span>
-              )}
-            </div>
-          )}
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 uppercase tracking-wider">
+                  <FileText className="w-3 h-3" />
+                  Post
+                </span>
+              )
+            )}
+            {!imageUrl && isPromoted && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 uppercase tracking-wider">
+                <TrendingUp className="w-3 h-3" />
+                Promocionado
+              </span>
+            )}
+            {showCompanyBadge && post.company_name && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-[#F4F8FB] text-[#1E293B] border border-slate-200">
+                <Building2 className="w-3 h-3 text-[#0369A1]" />
+                {post.company_name}
+              </span>
+            )}
+            {hasAnyAiData && (
+              <span className="inline-flex items-center gap-1 text-[#0369A1]">
+                <Sparkles className="w-3 h-3 text-[#21B6EA]" />
+                <span>Analizado con IA</span>
+              </span>
+            )}
+            {isRecentlyUpdated() && (
+              <span className="text-amber-700">· Modificado</span>
+            )}
+            {isAd && classification.adId && (
+              <span className="text-[10px] font-mono text-slate-500 tabular-nums" title={`Ad ID: ${classification.adId}`}>
+                · Ad #{classification.adId.slice(-6)}
+              </span>
+            )}
+          </div>
 
           {/* Post message */}
           <p className="text-[#1E293B] text-sm line-clamp-3 leading-relaxed mb-3.5">

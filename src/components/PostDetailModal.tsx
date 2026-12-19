@@ -1,12 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { MetaPost, MetaComment, MetaPageInfo } from '../types';
+import { MetaPost, MetaComment, MetaPageInfo, MetaPostCommentDistribution } from '../types';
 import {
   fetchPostComments,
+  fetchPostDistribution,
   addTestComment,
   analyze_single_post_comments_ai,
   resolveCommentAuthorName,
   isGenericPlaceholderName,
 } from '../services/metaSyncService';
+import {
+  getPostClassification,
+  buildAggregatedDistribution,
+  SENTIMENT_ORDER,
+  INTEREST_ORDER,
+  PRIORITY_ORDER,
+  normalizeDimensionName,
+  normalizeCategoryLabel,
+} from '../utils/postClassification';
 import {
   X,
   MessageSquare,
@@ -28,6 +38,11 @@ import {
   AlertTriangle,
   Database,
   BadgeCheck,
+  Megaphone,
+  FileText,
+  Table2,
+  ListTree,
+  Building2,
 } from 'lucide-react';
 
 interface PostDetailModalProps {
@@ -189,7 +204,9 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   companyName,
 }) => {
   const [comments, setComments] = useState<MetaComment[]>([]);
+  const [distributionRows, setDistributionRows] = useState<MetaPostCommentDistribution[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [commentsViewMode, setCommentsViewMode] = useState<'threads' | 'table'>('threads');
   const [newCommentText, setNewCommentText] = useState('');
   const [replyingTo, setReplyingTo] = useState<MetaComment | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -201,23 +218,32 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
   const [expandedAuthorCommentId, setExpandedAuthorCommentId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
+  const effectiveClientId = post?.client_id ? Number(post.client_id) : clientId;
+
   useEffect(() => {
     if (!post) return;
-    loadComments();
+    setDistributionRows(post.distribution_rows || []);
+    loadCommentsAndDistribution();
   }, [post]);
 
-  const loadComments = async () => {
+  const loadCommentsAndDistribution = async () => {
     if (!post?.id) return;
     setIsLoading(true);
     try {
-      const data = await fetchPostComments(clientId, post.id);
-      setComments(data);
+      const [commentsData, distData] = await Promise.all([
+        fetchPostComments(effectiveClientId, post.id),
+        fetchPostDistribution(effectiveClientId, post.id),
+      ]);
+      setComments(commentsData);
+      setDistributionRows(distData.length > 0 ? distData : post.distribution_rows || []);
     } catch (err) {
-      console.error('Error cargando comentarios:', err);
+      console.error('Error cargando comentarios y distribución:', err);
     } finally {
       setIsLoading(false);
     }
   };
+
+  const loadComments = loadCommentsAndDistribution;
 
   const handleCopy = (text: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -233,7 +259,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
     setIsSubmitting(true);
     try {
       await addTestComment(
-        clientId,
+        effectiveClientId,
         post.id,
         newCommentText.trim(),
         'Respuesta de Administrador',
@@ -241,7 +267,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
       );
       setNewCommentText('');
       setReplyingTo(null);
-      await loadComments();
+      await loadCommentsAndDistribution();
     } catch (err) {
       console.error('Error agregando comentario:', err);
     } finally {
@@ -269,7 +295,7 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
         await onAnalyzePostAi(post);
       } else {
         const targetId = post.id || post.meta_post_id;
-        const res = await analyze_single_post_comments_ai(clientId, targetId, undefined, false);
+        const res = await analyze_single_post_comments_ai(effectiveClientId, targetId, undefined, false);
         if (res.reason) {
           setAiFeedback({ message: res.reason, type: 'warn' });
         } else if (res.analyzed === 0) {
@@ -348,17 +374,74 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
     }
   };
 
+  const classification = getPostClassification(post);
+  const isAd = classification.kind === 'ad';
+  const isPromoted = classification.isPromoted;
+
+  // Flatten all comments + replies for the flat table view
+  const flatComments: MetaComment[] = [];
+  comments.forEach((c) => {
+    flatComments.push(c);
+    if (c.replies && c.replies.length > 0) {
+      c.replies.forEach((r) => flatComments.push(r));
+    }
+  });
+
+  // Compute percentage breakdown from meta_post_comment_distribution (falling back to detailed_distribution)
+  const postWithLoadedDist: MetaPost = {
+    ...post,
+    distribution_rows: distributionRows,
+  };
+  const aggDist = buildAggregatedDistribution([postWithLoadedDist]);
+
+  const getRelationalPct = (dim: 'SENTIMIENTO' | 'INTERES' | 'PRIORIDAD', cat: string, fallbackPct: number): number => {
+    const match = distributionRows.find(
+      (r) =>
+        normalizeDimensionName(r.dimension) === dim &&
+        normalizeCategoryLabel(dim, r.category) === cat
+    );
+    if (match && match.percentage !== undefined && match.percentage !== null && !isNaN(Number(match.percentage))) {
+      return Number(match.percentage);
+    }
+    return fallbackPct;
+  };
+
+  const latestDistUpdatedAt = distributionRows.reduce<string | null>((latest, r) => {
+    if (!r.analysis_updated_at) return latest;
+    if (!latest || new Date(r.analysis_updated_at) > new Date(latest)) return r.analysis_updated_at;
+    return latest;
+  }, post.analysis_updated_at || null);
+
   return (
     <div className="fixed inset-0 z-50 bg-[#0B0F19]/75 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 overflow-y-auto">
       <div
         id="post-detail-modal"
-        className="bg-white w-full max-w-3xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in-50 zoom-in-95 duration-150"
+        className="bg-white w-full max-w-4xl rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[92vh] animate-in fade-in-50 zoom-in-95 duration-150"
       >
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-[#F4F8FB]">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-[#21B6EA]"></span>
-            <h3 className="font-bold text-[#0B0F19] text-base tracking-tight">Detalle de Publicación Meta</h3>
+            <h3 className="font-bold text-[#0B0F19] text-base tracking-tight">
+              {isAd ? 'Detalle de Anuncio Meta' : 'Detalle de Publicación Meta'}
+            </h3>
+            {isAd ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#0B0F19] text-[#21B6EA] uppercase tracking-wider">
+                <Megaphone className="w-3 h-3" />
+                Anuncio
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200 uppercase tracking-wider">
+                <FileText className="w-3 h-3" />
+                Post
+              </span>
+            )}
+            {isPromoted && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 uppercase tracking-wider">
+                <TrendingUp className="w-3 h-3" />
+                Promocionado
+              </span>
+            )}
             <span className="text-xs text-slate-500 font-mono tabular-nums">ID: {post.meta_post_id}</span>
           </div>
 
@@ -484,10 +567,20 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2 text-[11px] text-slate-500 mt-0.5">
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 mt-0.5">
                         <span className="inline-flex items-center gap-1 text-[#0369A1] bg-[#E8F8FE] px-1.5 py-0.5 rounded font-semibold border border-[#21B6EA]/30">
-                          <Facebook className="w-2.5 h-2.5 text-[#0369A1]" /> Publicación oficial
+                          <Facebook className="w-2.5 h-2.5 text-[#0369A1]" />
+                          {isAd ? (isPromoted ? 'Anuncio promocionado' : 'Anuncio pagado') : 'Publicación orgánica'}
                         </span>
+                        <span className="font-mono text-[10px] text-slate-600 bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                          source_type: {classification.sourceType}
+                        </span>
+                        {post.company_name && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-[#1E293B] bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                            <Building2 className="w-2.5 h-2.5 text-[#0369A1]" />
+                            {post.company_name} (ID {post.client_id})
+                          </span>
+                        )}
                         <span>·</span>
                         <span className="font-mono tabular-nums">{formatDate(post.created_time)}</span>
                       </div>
@@ -531,184 +624,129 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                   Última sinc.: {formatDate(post.last_comment_sync_at)}
                 </span>
               )}
+              {isAd && classification.adId && (
+                <span className="flex items-center gap-1 text-[#0369A1] font-semibold">
+                  <Megaphone className="w-3 h-3" />
+                  _ad_id: {classification.adId}
+                </span>
+              )}
+              {isAd && classification.effectiveStoryId && (
+                <span className="flex items-center gap-1 text-[#1E293B]">
+                  _effective_object_story_id: {classification.effectiveStoryId}
+                </span>
+              )}
+              {isAd && (classification.adsCount || 0) > 0 && (
+                <span className="flex items-center gap-1 text-amber-800 font-semibold">
+                  _ads: {classification.adsCount}
+                </span>
+              )}
             </div>
           </div>
 
-          {/* AI Metrics Card for Post (if sentiment_distribution exists) */}
-          {post.raw_data?.sentiment_distribution && (
-            <div className="p-4 bg-[#E8F8FE]/60 rounded-xl border border-[#21B6EA]/35 text-xs space-y-3">
-              <div className="flex items-center justify-between border-b border-[#21B6EA]/25 pb-2">
-                <div className="flex items-center gap-1.5 font-bold text-[#0B0F19]">
-                  <Sparkles className="w-4 h-4 text-[#0369A1]" />
-                  <span>Análisis Inteligente de Comentarios con IA</span>
-                </div>
-                {post.analysis_updated_at && (
-                  <span className="text-[10px] text-[#0369A1] font-semibold font-mono tabular-nums">
-                    Actualizado: {formatDate(post.analysis_updated_at)}
-                  </span>
-                )}
+          {/* Desglose Porcentual Relacional de meta_post_comment_distribution */}
+          <div className="p-4 bg-[#E8F8FE]/55 rounded-xl border border-[#21B6EA]/35 text-xs space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#21B6EA]/25 pb-2">
+              <div className="flex items-center gap-1.5 font-bold text-[#0B0F19]">
+                <Sparkles className="w-4 h-4 text-[#0369A1]" />
+                <span>Desglose Porcentual (meta_post_comment_distribution)</span>
+                <span className="text-[10px] font-semibold text-[#0369A1] bg-white px-2 py-0.5 rounded border border-[#21B6EA]/30">
+                  {aggDist.source === 'relational'
+                    ? `${distributionRows.length} filas BD`
+                    : aggDist.source === 'computed'
+                    ? 'Calculado desde comentarios'
+                    : 'Sin distribución aún'}
+                </span>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                {/* Sentimiento */}
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1 tracking-wider">
-                    Sentimiento
-                  </span>
-                  {post.raw_data?.detailed_distribution?.sentimiento ? (
-                    <div className="flex flex-wrap gap-1 font-semibold text-[11px] uppercase font-mono tabular-nums">
-                      {Number(post.raw_data.detailed_distribution.sentimiento['MUY POSITIVO']) > 0 && (
-                        <span className="text-emerald-800 bg-emerald-100 px-1.5 py-0.5 rounded border border-emerald-300">
-                          +{post.raw_data.detailed_distribution.sentimiento['MUY POSITIVO']} MUY POSITIVO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.sentimiento['POSITIVO']) > 0 && (
-                        <span className="text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
-                          +{post.raw_data.detailed_distribution.sentimiento['POSITIVO']} POSITIVO
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.sentimiento['NEUTRAL']) > 0 || Number(post.raw_data.detailed_distribution.sentimiento['NEUTRO']) > 0) && (
-                        <span className="text-[#1E293B] bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">
-                          ~{(post.raw_data.detailed_distribution.sentimiento['NEUTRAL'] || 0) + (post.raw_data.detailed_distribution.sentimiento['NEUTRO'] || 0)} NEUTRO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.sentimiento['NEGATIVO']) > 0 && (
-                        <span className="text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
-                          -{post.raw_data.detailed_distribution.sentimiento['NEGATIVO']} NEGATIVO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.sentimiento['MUY NEGATIVO']) > 0 && (
-                        <span className="text-rose-900 bg-rose-100 px-1.5 py-0.5 rounded border border-rose-300 font-bold">
-                          -{post.raw_data.detailed_distribution.sentimiento['MUY NEGATIVO']} MUY NEGATIVO
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 font-bold text-xs uppercase font-mono tabular-nums">
-                      <span className="text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                        +{post.raw_data?.sentiment_distribution?.positivo || 0} POSITIVO
-                      </span>
-                      <span className="text-[#1E293B] bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                        ~{post.raw_data?.sentiment_distribution?.neutral || 0} NEUTRO
-                      </span>
-                      <span className="text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
-                        -{post.raw_data?.sentiment_distribution?.negativo || 0} NEGATIVO
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Interés de Compra */}
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1 tracking-wider">
-                    Interés Comercial
-                  </span>
-                  {post.raw_data?.detailed_distribution?.interes ? (
-                    <div className="flex flex-wrap gap-1 font-semibold text-[11px] uppercase font-mono tabular-nums">
-                      {Number(post.raw_data.detailed_distribution.interes['MUY ALTO']) > 0 && (
-                        <span className="text-[#21B6EA] bg-[#0B0F19] px-1.5 py-0.5 rounded border border-[#0B0F19] font-bold">
-                          {post.raw_data.detailed_distribution.interes['MUY ALTO']} MUY ALTO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.interes['ALTO']) > 0 && (
-                        <span className="text-[#0369A1] bg-[#E8F8FE] px-1.5 py-0.5 rounded border border-[#21B6EA]/40 font-bold">
-                          {post.raw_data.detailed_distribution.interes['ALTO']} ALTO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.interes['MEDIO']) > 0 && (
-                        <span className="text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
-                          {post.raw_data.detailed_distribution.interes['MEDIO']} MEDIO
-                        </span>
-                      )}
-                      {Number(post.raw_data.detailed_distribution.interes['BAJO']) > 0 && (
-                        <span className="text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
-                          {post.raw_data.detailed_distribution.interes['BAJO']} BAJO
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.interes['MUY BAJO']) > 0 || Number(post.raw_data.detailed_distribution.interes['NINGUNO']) > 0) && (
-                        <span className="text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">
-                          {(post.raw_data.detailed_distribution.interes['MUY BAJO'] || 0) + (post.raw_data.detailed_distribution.interes['NINGUNO'] || 0)} MUY BAJO
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1.5 font-bold text-xs flex-wrap uppercase font-mono tabular-nums">
-                      {post.raw_data?.interest_distribution?.alto ? (
-                        <span className="text-[#0369A1] bg-[#E8F8FE] px-2 py-0.5 rounded border border-[#21B6EA]/40">
-                          {post.raw_data.interest_distribution.alto} ALTO
-                        </span>
-                      ) : null}
-                      {post.raw_data?.interest_distribution?.medio ? (
-                        <span className="text-sky-700 bg-sky-50 px-2 py-0.5 rounded border border-sky-200">
-                          {post.raw_data.interest_distribution.medio} MEDIO
-                        </span>
-                      ) : null}
-                      {post.raw_data?.interest_distribution?.bajo ? (
-                        <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                          {post.raw_data.interest_distribution.bajo} BAJO
-                        </span>
-                      ) : null}
-                      {(!post.raw_data?.interest_distribution?.alto && !post.raw_data?.interest_distribution?.medio && !post.raw_data?.interest_distribution?.bajo) && (
-                        <span className="text-slate-500 font-normal">MUY BAJO</span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Prioridad de Atención */}
-                <div className="bg-white p-3 rounded-lg border border-slate-200">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 block mb-1 tracking-wider">
-                    Prioridad de Atención
-                  </span>
-                  {post.raw_data?.detailed_distribution?.prioridad ? (
-                    <div className="flex flex-wrap gap-1 font-semibold text-[11px] uppercase font-mono tabular-nums">
-                      {(Number(post.raw_data.detailed_distribution.prioridad['MUY ALTA']) > 0 || Number(post.raw_data.detailed_distribution.prioridad['MUY ALTO']) > 0) && (
-                        <span className="text-rose-900 bg-rose-100 px-1.5 py-0.5 rounded border border-rose-300 font-bold">
-                          {(post.raw_data.detailed_distribution.prioridad['MUY ALTA'] || 0) + (post.raw_data.detailed_distribution.prioridad['MUY ALTO'] || 0)} MUY ALTA
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.prioridad['ALTA']) > 0 || Number(post.raw_data.detailed_distribution.prioridad['ALTO']) > 0) && (
-                        <span className="text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200">
-                          {(post.raw_data.detailed_distribution.prioridad['ALTA'] || 0) + (post.raw_data.detailed_distribution.prioridad['ALTO'] || 0)} ALTA
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.prioridad['MEDIA']) > 0 || Number(post.raw_data.detailed_distribution.prioridad['MEDIO']) > 0) && (
-                        <span className="text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded border border-amber-200">
-                          {(post.raw_data.detailed_distribution.prioridad['MEDIA'] || 0) + (post.raw_data.detailed_distribution.prioridad['MEDIO'] || 0)} MEDIA
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.prioridad['BAJA']) > 0 || Number(post.raw_data.detailed_distribution.prioridad['BAJO']) > 0) && (
-                        <span className="text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded border border-slate-200">
-                          {(post.raw_data.detailed_distribution.prioridad['BAJA'] || 0) + (post.raw_data.detailed_distribution.prioridad['BAJO'] || 0)} BAJA
-                        </span>
-                      )}
-                      {(Number(post.raw_data.detailed_distribution.prioridad['MUY BAJA']) > 0 || Number(post.raw_data.detailed_distribution.prioridad['MUY BAJO']) > 0) && (
-                        <span className="text-slate-500 bg-slate-50 px-1.5 py-0.5 rounded border border-slate-200">
-                          {(post.raw_data.detailed_distribution.prioridad['MUY BAJA'] || 0) + (post.raw_data.detailed_distribution.prioridad['MUY BAJO'] || 0)} MUY BAJA
-                        </span>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-1.5 font-bold text-xs uppercase font-mono tabular-nums">
-                      {post.raw_data?.priority_distribution?.alta ? (
-                        <span className="text-rose-700 bg-rose-100 px-2 py-0.5 rounded border border-rose-300">
-                          {post.raw_data.priority_distribution.alta} ALTA
-                        </span>
-                      ) : null}
-                      {post.raw_data?.priority_distribution?.media ? (
-                        <span className="text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                          {post.raw_data.priority_distribution.media} MEDIA
-                        </span>
-                      ) : null}
-                      {(!post.raw_data?.priority_distribution?.alta && !post.raw_data?.priority_distribution?.media) && (
-                        <span className="text-slate-500 font-normal">AL DÍA</span>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
+              {latestDistUpdatedAt && (
+                <span className="text-[10px] text-[#0369A1] font-semibold font-mono tabular-nums">
+                  analysis_updated_at: {formatDate(latestDistUpdatedAt)}
+                </span>
+              )}
             </div>
-          )}
+
+            {aggDist.source === 'none' ? (
+              <p className="text-[11px] text-slate-600">
+                Aún no hay registros en <code className="font-mono">meta_post_comment_distribution</code> para esta publicación. Ejecuta &ldquo;Analizar Post con IA&rdquo; o refresca desde BD.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  {
+                    key: 'SENTIMIENTO' as const,
+                    title: 'SENTIMIENTO',
+                    total: aggDist.totals.SENTIMIENTO,
+                    order: SENTIMENT_ORDER,
+                    colors: {
+                      'MUY NEGATIVO': 'bg-rose-700',
+                      NEGATIVO: 'bg-rose-500',
+                      NEUTRO: 'bg-slate-400',
+                      POSITIVO: 'bg-emerald-500',
+                      'MUY POSITIVO': 'bg-emerald-700',
+                    } as Record<string, string>,
+                  },
+                  {
+                    key: 'INTERES' as const,
+                    title: 'INTERES',
+                    total: aggDist.totals.INTERES,
+                    order: INTEREST_ORDER,
+                    colors: {
+                      'MUY BAJO': 'bg-slate-400',
+                      BAJO: 'bg-sky-300',
+                      MEDIO: 'bg-[#21B6EA]',
+                      ALTO: 'bg-[#1E293B]',
+                      'MUY ALTO': 'bg-[#0B0F19]',
+                    } as Record<string, string>,
+                  },
+                  {
+                    key: 'PRIORIDAD' as const,
+                    title: 'PRIORIDAD',
+                    total: aggDist.totals.PRIORIDAD,
+                    order: PRIORITY_ORDER,
+                    colors: {
+                      'MUY BAJA': 'bg-slate-400',
+                      BAJA: 'bg-emerald-500',
+                      MEDIA: 'bg-amber-500',
+                      ALTA: 'bg-orange-500',
+                      'MUY ALTA': 'bg-rose-600',
+                    } as Record<string, string>,
+                  },
+                ].map((dim) => (
+                  <div key={dim.key} className="bg-white p-3 rounded-lg border border-slate-200 space-y-2">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                      <span className="text-[10px] uppercase font-bold text-[#0B0F19] tracking-wider">
+                        {dim.title}
+                      </span>
+                      <span className="text-[10px] font-mono tabular-nums text-slate-500 font-semibold">
+                        n={dim.total}
+                      </span>
+                    </div>
+                    <div className="space-y-1.5">
+                      {aggDist[dim.key].map((bucket) => {
+                        const pct = getRelationalPct(dim.key, bucket.category, bucket.percentage);
+                        const barColor = dim.colors[bucket.category] || 'bg-[#21B6EA]';
+                        return (
+                          <div key={bucket.category} className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[10px] font-mono tabular-nums">
+                              <span className="font-semibold text-[#1E293B]">{bucket.category}</span>
+                              <span className="text-slate-600">
+                                <strong className="text-[#0B0F19]">{bucket.count}</strong> · {pct.toFixed(1)}%
+                              </span>
+                            </div>
+                            <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                              <div
+                                style={{ width: `${Math.min(100, Math.max(0, pct))}%` }}
+                                className={`h-full rounded-full transition-all duration-300 ${barColor}`}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
 
           {/* Comments Section */}
           <div>
@@ -716,27 +754,59 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
               <div>
                 <h4 className="text-sm font-bold text-[#0B0F19] flex items-center gap-2">
                   <MessageSquare className="w-4 h-4 text-[#0369A1]" />
-                  Comentarios (<span className="font-mono tabular-nums">{comments.reduce((acc, c) => acc + 1 + (c.replies?.length || 0), 0)}</span>)
+                  Comentarios de <code className="font-mono text-xs text-[#0369A1]">meta_comments</code> (
+                  <span className="font-mono tabular-nums">{flatComments.length}</span>)
                 </h4>
-                <span className="text-[11px] text-slate-500">Haz clic en &ldquo;Ver detalle&rdquo; para consultar la ficha de cada persona</span>
+                <span className="text-[11px] text-slate-500">
+                  Incluye sentiment_level, interest_level, priority_level y analysis_updated_at
+                </span>
               </div>
 
-              <button
-                type="button"
-                onClick={handleAnalyzeThisPostAi}
-                disabled={isAnalyzingAi || comments.length === 0}
-                className="px-2.5 py-1.5 text-xs font-bold text-[#0B0F19] bg-[#E8F8FE] hover:bg-[#21B6EA]/25 disabled:opacity-50 rounded-lg border border-[#21B6EA]/40 flex items-center gap-1.5 transition-colors cursor-pointer self-start sm:self-auto"
-                title="Analizar estos comentarios con IA"
-              >
-                <Sparkles className={`w-3.5 h-3.5 text-[#0369A1] ${isAnalyzingAi ? 'animate-spin' : ''}`} />
-                <span>{isAnalyzingAi ? 'Analizando comentarios...' : 'Analizar Comentarios con IA'}</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                <div className="flex items-center bg-[#F4F8FB] border border-slate-200 p-0.5 rounded-lg text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setCommentsViewMode('threads')}
+                    className={`px-2 py-1 rounded-md flex items-center gap-1 cursor-pointer transition-colors ${
+                      commentsViewMode === 'threads'
+                        ? 'bg-white text-[#0B0F19] shadow-2xs font-bold'
+                        : 'text-slate-600 hover:text-[#0B0F19]'
+                    }`}
+                  >
+                    <ListTree className="w-3 h-3" />
+                    <span>Hilos</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCommentsViewMode('table')}
+                    className={`px-2 py-1 rounded-md flex items-center gap-1 cursor-pointer transition-colors ${
+                      commentsViewMode === 'table'
+                        ? 'bg-white text-[#0B0F19] shadow-2xs font-bold'
+                        : 'text-slate-600 hover:text-[#0B0F19]'
+                    }`}
+                  >
+                    <Table2 className="w-3 h-3" />
+                    <span>Tabla</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleAnalyzeThisPostAi}
+                  disabled={isAnalyzingAi || comments.length === 0}
+                  className="px-2.5 py-1.5 text-xs font-bold text-[#0B0F19] bg-[#E8F8FE] hover:bg-[#21B6EA]/25 disabled:opacity-50 rounded-lg border border-[#21B6EA]/40 flex items-center gap-1.5 transition-colors cursor-pointer"
+                  title="Analizar estos comentarios con IA"
+                >
+                  <Sparkles className={`w-3.5 h-3.5 text-[#0369A1] ${isAnalyzingAi ? 'animate-spin' : ''}`} />
+                  <span>{isAnalyzingAi ? 'Analizando...' : 'Analizar con IA'}</span>
+                </button>
+              </div>
             </div>
 
             {isLoading ? (
               <div className="py-8 text-center text-slate-500 text-sm flex items-center justify-center gap-2">
                 <RefreshCw className="w-4 h-4 animate-spin text-[#21B6EA]" />
-                Cargando comentarios...
+                Cargando comentarios y distribución...
               </div>
             ) : comments.length === 0 ? (
               <div className="py-8 text-center bg-[#F4F8FB] rounded-xl border border-dashed border-slate-300">
@@ -744,6 +814,45 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                 <p className="text-[11px] text-slate-400 mt-1">
                   Usa el formulario inferior para agregar un comentario o haz clic en &ldquo;Actualizar Comentarios&rdquo;.
                 </p>
+              </div>
+            ) : commentsViewMode === 'table' ? (
+              <div className="border border-slate-200 rounded-xl overflow-x-auto bg-white">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-[#F4F8FB] border-b border-slate-200 text-[10px] uppercase tracking-wider text-slate-500 font-bold">
+                      <th className="py-2.5 px-3">Autor / Fecha</th>
+                      <th className="py-2.5 px-3">Comentario</th>
+                      <th className="py-2.5 px-3">sentiment_level</th>
+                      <th className="py-2.5 px-3">interest_level</th>
+                      <th className="py-2.5 px-3">priority_level</th>
+                      <th className="py-2.5 px-3">analysis_updated_at</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {flatComments.map((c) => (
+                      <tr key={c.meta_comment_id} className="hover:bg-[#F4F8FB]/60 transition-colors align-top">
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          <div className="font-bold text-[#0B0F19]">{resolveCommentAuthorName(c)}</div>
+                          <div className="text-[10px] font-mono text-slate-500 tabular-nums">
+                            {formatDate(c.created_time)}
+                          </div>
+                          {c.meta_parent_comment_id && (
+                            <span className="text-[9px] text-[#0369A1] font-semibold">↳ Respuesta</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 text-[#1E293B] max-w-xs break-words leading-relaxed">
+                          {c.message || <span className="italic text-slate-400">Sin texto</span>}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">{renderSentimentBadge(c.sentiment_level)}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">{renderInterestBadge(c.interest_level)}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">{renderPriorityBadge(c.priority_level)}</td>
+                        <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[10px] text-slate-600 tabular-nums">
+                          {c.analysis_updated_at ? formatDate(c.analysis_updated_at) : 'Pendiente'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             ) : (
               <div className="space-y-3">
@@ -951,11 +1060,15 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                         {comment.message}
                       </p>
 
-                      {/* Insignias de Clasificación por IA: OBLIGATORIAMENTE LOS 3 NIVELES */}
+                      {/* Insignias de Clasificación por IA: OBLIGATORIAMENTE LOS 3 NIVELES + analysis_updated_at */}
                       <div className="mt-2 pl-10.5 flex flex-wrap items-center gap-1.5 text-[10px]">
                         {renderSentimentBadge(comment.sentiment_level)}
                         {renderInterestBadge(comment.interest_level)}
                         {renderPriorityBadge(comment.priority_level)}
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-slate-500 bg-[#F4F8FB] px-1.5 py-0.5 rounded border border-slate-200 tabular-nums">
+                          <Clock className="w-2.5 h-2.5 text-slate-400" />
+                          {comment.analysis_updated_at ? formatDate(comment.analysis_updated_at) : 'Sin análisis'}
+                        </span>
 
                         {Boolean(comment.reason || comment.raw_data?.ai_analysis?.reason) && (
                           <span
@@ -1005,11 +1118,15 @@ export const PostDetailModal: React.FC<PostDetailModalProps> = ({
                                 </div>
                                 <p className="text-[#1E293B]">{reply.message}</p>
 
-                                {/* 3 Niveles Obligatorios en respuestas */}
+                                {/* 3 Niveles Obligatorios + analysis_updated_at en respuestas */}
                                 <div className="mt-1.5 flex flex-wrap items-center gap-1 text-[9px]">
                                   {renderSentimentBadge(reply.sentiment_level)}
                                   {renderInterestBadge(reply.interest_level)}
                                   {renderPriorityBadge(reply.priority_level)}
+                                  <span className="inline-flex items-center gap-1 text-[9px] font-mono text-slate-500 bg-white px-1.5 py-0.5 rounded border border-slate-200 tabular-nums">
+                                    <Clock className="w-2.5 h-2.5 text-slate-400" />
+                                    {reply.analysis_updated_at ? formatDate(reply.analysis_updated_at) : 'Sin análisis'}
+                                  </span>
                                 </div>
                               </div>
                             );

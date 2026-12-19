@@ -50,11 +50,26 @@ export interface PriorityDistribution {
   muy_baja?: number;
 }
 
+export type PostViewMode = 'grouped' | 'all' | 'posts' | 'ads';
+
+export type PostContentKind = 'organic' | 'ad';
+
+export interface PostClassification {
+  kind: PostContentKind;
+  isPromoted: boolean;
+  sourceType: string;
+  reason: string;
+  adId?: string | null;
+  effectiveStoryId?: string | null;
+  adsCount?: number;
+}
+
 export interface MetaPost {
   id?: number | string;
   client_id: number;
   meta_page_id: string | number;
   meta_post_id: string;
+  source_type?: string | null;
   message: string | null;
   created_time: string | null;
   updated_time: string | null;
@@ -66,6 +81,9 @@ export interface MetaPost {
     sentiment_distribution?: SentimentDistribution;
     interest_distribution?: InterestDistribution;
     priority_distribution?: PriorityDistribution;
+    _ad_id?: string | number | null;
+    _effective_object_story_id?: string | null;
+    _ads?: any;
     [key: string]: any;
   } | null;
   last_comment_sync_at?: string | null;
@@ -73,9 +91,20 @@ export interface MetaPost {
   analysis_updated_at?: string | null;
   created_at?: string;
   updated_at?: string;
-  // Computed / UI helpers
+  // Computed / UI helpers (cross-referenced from meta_comments, meta_post_comment_distribution, companies, sync_process_logs)
   comments_count?: number;
   is_new_delta?: boolean;
+  content_kind?: PostContentKind;
+  is_promoted?: boolean;
+  classification?: PostClassification;
+  company_name?: string;
+  company_logo?: string;
+  distribution_rows?: MetaPostCommentDistribution[];
+  matched_sentiments?: string[];
+  matched_interests?: string[];
+  matched_priorities?: string[];
+  last_sync_log?: ActiveSyncProcess | null;
+  [key: string]: any;
 }
 
 export type SentimentLevel =

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../AuthContext';
 import { Header } from './Header';
 import { PostCard } from './PostCard';
@@ -7,26 +7,34 @@ import { SyncLogsModal } from './SyncLogsModal';
 import { MetaConfigModal } from './MetaConfigModal';
 import { CompanyConfigView } from './CompanyConfigView';
 import { AiReportsView } from './AiReportsView';
+import { GroupDistributionSummary, PostsTableView } from './GroupDistributionSummary';
 import {
   MetaPost,
   SyncResult,
   SyncLogEntry,
+  ActiveSyncProcess,
+  PostViewMode,
 } from '../types';
 import {
-  syncCompany,
   fetchCompanyPosts,
   fetchSinglePostFromDb,
   fetchMetaPageInfo,
+  fetchLatestSyncProcessLog,
+  formatToGmtMinus5,
   analyze_company_comments_ai,
   analyze_single_post_comments_ai,
   sync_single_post_comments,
-  getFreshCompanyMetaToken,
-  getLlmInternalCurlExample,
   sanitizeUserLogMessage,
   MetaPageInfo,
   triggerMetaPostsWebhook,
-  getMetaPostsWebhookCurl,
 } from '../services/metaSyncService';
+import {
+  getPostClassification,
+  buildAggregatedDistribution,
+  SENTIMENT_ORDER,
+  INTEREST_ORDER,
+  PRIORITY_ORDER,
+} from '../utils/postClassification';
 import {
   Search,
   Filter,
@@ -35,7 +43,6 @@ import {
   Layers,
   MessageSquare,
   Clock,
-  AlertCircle,
   BarChart3,
   Sliders,
   Settings,
@@ -43,10 +50,6 @@ import {
   ShieldAlert,
   Facebook,
   ExternalLink,
-  CheckCircle2,
-  Terminal,
-  Copy,
-  Check,
   X,
   Database,
   Globe,
@@ -56,16 +59,33 @@ import {
   Users,
   BadgeCheck,
   MessageCircle,
+  Megaphone,
+  FileText,
+  TrendingUp,
+  LayoutGrid,
+  Table2,
+  Building2,
+  RotateCcw,
 } from 'lucide-react';
 
 export const DashboardView: React.FC = () => {
-  const { company, refreshCompanyData } = useAuth();
-  const clientId = company?.client_id || 1;
+  const { company, companiesList, refreshCompanyData } = useAuth();
+  const activeCompanyClientId = company?.client_id || 1;
+
+  // Filtro por client_id (empresa desde companies) - por defecto la empresa activa
+  const [selectedClientId, setSelectedClientId] = useState<number | 'all'>(activeCompanyClientId);
+
+  useEffect(() => {
+    setSelectedClientId(activeCompanyClientId);
+  }, [activeCompanyClientId]);
+
+  const clientId = selectedClientId === 'all' ? activeCompanyClientId : selectedClientId;
 
   // Active navigation tab: 'feed', 'reports' or 'config'
   const [activeTab, setActiveTab] = useState<'feed' | 'reports' | 'config'>('feed');
 
   const [posts, setPosts] = useState<MetaPost[]>([]);
+  const [latestSyncLog, setLatestSyncLog] = useState<ActiveSyncProcess | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isSyncing, setIsSyncing] = useState(false);
   const [isRefreshingDb, setIsRefreshingDb] = useState(false);
@@ -89,13 +109,21 @@ export const DashboardView: React.FC = () => {
   const [syncLogs, setSyncLogs] = useState<SyncLogEntry[]>([]);
   const [lastSyncResult, setLastSyncResult] = useState<SyncResult | null>(null);
 
+  // View Mode & Layout state
+  const [viewMode, setViewMode] = useState<PostViewMode>('grouped');
+  const [displayLayout, setDisplayLayout] = useState<'cards' | 'table'>('cards');
+
   // Search & Filter state
   const [searchQuery, setSearchQuery] = useState('');
   const [filterSort, setFilterSort] = useState<'recent' | 'comments' | 'updated'>('recent');
+  const [sourceTypeFilter, setSourceTypeFilter] = useState<string>('all');
+  const [sentimentFilter, setSentimentFilter] = useState<string>('all');
+  const [interestFilter, setInterestFilter] = useState<string>('all');
+  const [priorityFilter, setPriorityFilter] = useState<string>('all');
 
   useEffect(() => {
     loadPosts();
-  }, [clientId, company?.meta_page_id]);
+  }, [selectedClientId, company?.meta_page_id]);
 
   // Fetch page info whenever credentials are present
   useEffect(() => {
@@ -111,8 +139,12 @@ export const DashboardView: React.FC = () => {
   const loadPosts = async () => {
     setIsLoading(true);
     try {
-      const data = await fetchCompanyPosts(clientId, company?.meta_page_id);
+      const [data, syncLog] = await Promise.all([
+        fetchCompanyPosts(selectedClientId, company?.meta_page_id),
+        fetchLatestSyncProcessLog(selectedClientId),
+      ]);
       setPosts(data);
+      setLatestSyncLog(syncLog);
     } catch (err) {
       console.error('Error cargando posts:', err);
     } finally {
@@ -173,7 +205,8 @@ export const DashboardView: React.FC = () => {
 
     try {
       // Analizar comentarios con filtro del último año (por defecto)
-      const res = await analyze_single_post_comments_ai(clientId, targetId, handleLog, false, aiDateFilter);
+      const targetClientId = Number(post.client_id) || clientId;
+      const res = await analyze_single_post_comments_ai(targetClientId, targetId, handleLog, false, aiDateFilter);
       await loadPosts();
 
       // Si el post analizado está abierto en el modal, refrescarlo
@@ -229,7 +262,8 @@ export const DashboardView: React.FC = () => {
     });
 
     try {
-      const res = await triggerMetaPostsWebhook(clientId, cleanPageId, cleanPostId, handleLog);
+      const targetClientId = Number(post.client_id) || clientId;
+      const res = await triggerMetaPostsWebhook(targetClientId, cleanPageId, cleanPostId, handleLog);
 
       handleLog({
         id: crypto.randomUUID(),
@@ -281,7 +315,8 @@ export const DashboardView: React.FC = () => {
     });
 
     try {
-      const updatedPost = await fetchSinglePostFromDb(clientId, post.id, post.meta_post_id);
+      const targetClientId = Number(post.client_id) || clientId;
+      const updatedPost = await fetchSinglePostFromDb(targetClientId, post.id, post.meta_post_id);
       if (updatedPost) {
         setPosts((prevPosts) =>
           prevPosts.map((p) =>
@@ -429,7 +464,8 @@ export const DashboardView: React.FC = () => {
     });
 
     try {
-      const res = await sync_single_post_comments(clientId, post.id, post.meta_post_id, handleLog);
+      const targetClientId = Number(post.client_id) || clientId;
+      const res = await sync_single_post_comments(targetClientId, post.id, post.meta_post_id, handleLog);
       handleLog({
         id: crypto.randomUUID(),
         timestamp: new Date().toISOString(),
@@ -456,33 +492,192 @@ export const DashboardView: React.FC = () => {
     }
   };
 
-  // Filter & Sort Posts
-  const filteredPosts = posts
-    .filter((p) => {
-      if (!searchQuery) return true;
-      const q = searchQuery.toLowerCase();
-      return (
-        p.message?.toLowerCase().includes(q) ||
-        p.meta_post_id.toLowerCase().includes(q)
-      );
-    })
-    .sort((a, b) => {
-      if (filterSort === 'comments') {
-        return (b.comments_count || 0) - (a.comments_count || 0);
+  // Distinct extra source_type values present in meta_posts
+  const extraSourceTypes = useMemo(() => {
+    const set = new Set<string>();
+    posts.forEach((p) => {
+      const st = String(getPostClassification(p).sourceType || '').trim().toLowerCase();
+      if (st && st !== 'organic' && st !== 'ad_post') {
+        set.add(st);
       }
-      if (filterSort === 'updated') {
-        const timeA = new Date(a.updated_time || a.created_time || 0).getTime();
-        const timeB = new Date(b.updated_time || b.created_time || 0).getTime();
-        return timeB - timeA;
-      }
-      // default: recent
-      const timeA = new Date(a.created_time || 0).getTime();
-      const timeB = new Date(b.created_time || 0).getTime();
-      return timeB - timeA;
     });
+    return Array.from(set).sort();
+  }, [posts]);
 
-  const totalComments = posts.reduce((acc, p) => acc + (p.comments_count || 0), 0);
+  // Filter & Sort Posts
+  const filteredPosts = useMemo(() => {
+    return posts
+      .filter((p) => {
+        const cls = getPostClassification(p);
+
+        // Search by meta_post_id or message
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          const matchText =
+            p.message?.toLowerCase().includes(q) ||
+            String(p.meta_post_id || '').toLowerCase().includes(q);
+          if (!matchText) return false;
+        }
+
+        // Filter by source_type
+        if (sourceTypeFilter !== 'all') {
+          if (sourceTypeFilter === 'promoted') {
+            if (!cls.isPromoted) return false;
+          } else if (sourceTypeFilter === 'ad_post') {
+            if (cls.kind !== 'ad') return false;
+          } else if (sourceTypeFilter === 'organic') {
+            if (cls.kind !== 'organic') return false;
+          } else if (cls.sourceType.toLowerCase() !== sourceTypeFilter.toLowerCase()) {
+            return false;
+          }
+        }
+
+        // Filter by sentiment_level (from cross-referenced meta_comments & meta_post_comment_distribution)
+        if (sentimentFilter !== 'all') {
+          if (!p.matched_sentiments?.includes(sentimentFilter)) return false;
+        }
+
+        // Filter by interest_level
+        if (interestFilter !== 'all') {
+          if (!p.matched_interests?.includes(interestFilter)) return false;
+        }
+
+        // Filter by priority_level
+        if (priorityFilter !== 'all') {
+          if (!p.matched_priorities?.includes(priorityFilter)) return false;
+        }
+
+        return true;
+      })
+      .sort((a, b) => {
+        if (filterSort === 'comments') {
+          return (b.comments_count || 0) - (a.comments_count || 0);
+        }
+        if (filterSort === 'updated') {
+          const timeA = new Date(a.updated_time || a.created_time || 0).getTime();
+          const timeB = new Date(b.updated_time || b.created_time || 0).getTime();
+          return timeB - timeA;
+        }
+        const timeA = new Date(a.created_time || 0).getTime();
+        const timeB = new Date(b.created_time || 0).getTime();
+        return timeB - timeA;
+      });
+  }, [posts, searchQuery, sourceTypeFilter, sentimentFilter, interestFilter, priorityFilter, filterSort]);
+
+  // Separation into Posts (organic) and Anuncios (ad)
+  const organicPosts = useMemo(
+    () => filteredPosts.filter((p) => getPostClassification(p).kind === 'organic'),
+    [filteredPosts]
+  );
+  const adPosts = useMemo(
+    () => filteredPosts.filter((p) => getPostClassification(p).kind === 'ad'),
+    [filteredPosts]
+  );
+  const promotedAdsCount = useMemo(
+    () => adPosts.filter((p) => getPostClassification(p).isPromoted).length,
+    [adPosts]
+  );
+
+  // Totals across all loaded posts for KPI cards
+  const allOrganicPosts = useMemo(
+    () => posts.filter((p) => getPostClassification(p).kind === 'organic'),
+    [posts]
+  );
+  const allAdPosts = useMemo(
+    () => posts.filter((p) => getPostClassification(p).kind === 'ad'),
+    [posts]
+  );
+  const allPromotedCount = useMemo(
+    () => allAdPosts.filter((p) => getPostClassification(p).isPromoted).length,
+    [allAdPosts]
+  );
+
+  const organicCommentsTotal = useMemo(
+    () => allOrganicPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0),
+    [allOrganicPosts]
+  );
+  const adCommentsTotal = useMemo(
+    () => allAdPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0),
+    [allAdPosts]
+  );
+  const totalComments = organicCommentsTotal + adCommentsTotal;
+
+  const organicDistSummary = useMemo(
+    () => buildAggregatedDistribution(organicPosts),
+    [organicPosts]
+  );
+  const adDistSummary = useMemo(
+    () => buildAggregatedDistribution(adPosts),
+    [adPosts]
+  );
+
+  const hasActiveFilters =
+    Boolean(searchQuery.trim()) ||
+    sourceTypeFilter !== 'all' ||
+    sentimentFilter !== 'all' ||
+    interestFilter !== 'all' ||
+    priorityFilter !== 'all' ||
+    selectedClientId !== activeCompanyClientId;
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    setSourceTypeFilter('all');
+    setSentimentFilter('all');
+    setInterestFilter('all');
+    setPriorityFilter('all');
+    setSelectedClientId(activeCompanyClientId);
+  };
+
+  const isMultiCompany = selectedClientId === 'all';
   const isMetaConfigured = Boolean(company?.meta_page_id && company?.meta_token);
+
+  const syncStatusBadge = useMemo(() => {
+    if (!latestSyncLog) {
+      return { label: 'Sin registros', className: 'text-slate-600 bg-slate-100 border-slate-200' };
+    }
+    const s = String(latestSyncLog.status || '').toUpperCase().trim();
+    if (s.includes('PROCESO') || s.includes('RUN')) {
+      return { label: latestSyncLog.status, className: 'text-amber-800 bg-amber-50 border-amber-300' };
+    }
+    if (s.includes('ERROR') || s.includes('FAIL')) {
+      return { label: latestSyncLog.status, className: 'text-rose-800 bg-rose-50 border-rose-300' };
+    }
+    return { label: latestSyncLog.status || 'COMPLETADO', className: 'text-emerald-800 bg-emerald-50 border-emerald-200' };
+  }, [latestSyncLog]);
+
+  const renderPostCollection = (items: MetaPost[]) => {
+    if (displayLayout === 'table') {
+      return (
+        <PostsTableView
+          posts={items}
+          showCompanyBadge={isMultiCompany}
+          onSelect={(p) => setSelectedPost(p)}
+          onRefreshPostAi={handleRefreshPostAi}
+          onRefreshPostDb={handleRefreshSinglePostDb}
+          refreshingPostId={refreshingPostId}
+          refreshingDbPostId={refreshingDbPostId}
+        />
+      );
+    }
+    return (
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        {items.map((post) => (
+          <PostCard
+            key={post.meta_post_id || post.id}
+            post={post}
+            onSelect={(p) => setSelectedPost(p)}
+            onRefreshPostAi={handleRefreshPostAi}
+            isRefreshing={refreshingPostId === (post.id || post.meta_post_id)}
+            onRefreshPostDb={handleRefreshSinglePostDb}
+            isRefreshingDb={refreshingDbPostId === (post.id || post.meta_post_id)}
+            pageInfo={isMultiCompany ? null : pageInfo}
+            companyName={post.company_name || company?.name}
+            showCompanyBadge={isMultiCompany}
+          />
+        ))}
+      </div>
+    );
+  };
 
   return (
     <div id="dashboard-container" className="min-h-screen bg-[#F4F8FB] text-[#0B0F19] flex flex-col">
@@ -753,18 +948,46 @@ export const DashboardView: React.FC = () => {
               </div>
             )}
 
-            {/* KPI / Stats Banner */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            {/* KPIs por grupo: Posts vs. Anuncios, comments_count y estado desde sync_process_logs */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-4">
               <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex items-center justify-between">
                 <div>
                   <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
-                    Publicaciones
+                    Posts (Orgánicos)
                   </span>
-                  <p className="text-2xl font-extrabold text-[#0B0F19] mt-1 font-mono tabular-nums">{posts.length}</p>
-                  <span className="text-[11px] text-slate-500">Publicaciones registradas</span>
+                  <p className="text-2xl font-extrabold text-[#0B0F19] mt-1 font-mono tabular-nums">
+                    {allOrganicPosts.length}
+                  </p>
+                  <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    {posts.length > 0 ? Math.round((allOrganicPosts.length / posts.length) * 100) : 0}% ·{' '}
+                    <strong className="text-[#1E293B]">{organicCommentsTotal}</strong> coment.
+                  </span>
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-[#E8F8FE] text-[#0369A1] border border-[#21B6EA]/30 flex items-center justify-center">
-                  <Layers className="w-5 h-5 text-[#21B6EA]" />
+                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
+                  <FileText className="w-5 h-5" />
+                </div>
+              </div>
+
+              <div className="bg-white p-4 rounded-2xl border border-[#21B6EA]/40 shadow-2xs flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
+                    Anuncios (Ads)
+                  </span>
+                  <p className="text-2xl font-extrabold text-[#0B0F19] mt-1 font-mono tabular-nums">
+                    {allAdPosts.length}
+                  </p>
+                  <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    {posts.length > 0 ? Math.round((allAdPosts.length / posts.length) * 100) : 0}% ·{' '}
+                    <strong className="text-[#0369A1]">{adCommentsTotal}</strong> coment.
+                    {allPromotedCount > 0 && (
+                      <span className="text-amber-800 font-sans font-semibold">
+                        {' '}· {allPromotedCount} prom.
+                      </span>
+                    )}
+                  </span>
+                </div>
+                <div className="w-10 h-10 rounded-xl bg-[#0B0F19] text-[#21B6EA] flex items-center justify-center shrink-0">
+                  <Megaphone className="w-5 h-5" />
                 </div>
               </div>
 
@@ -773,162 +996,352 @@ export const DashboardView: React.FC = () => {
                   <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
                     Comentarios Totales
                   </span>
-                  <p className="text-2xl font-extrabold text-[#0369A1] mt-1 font-mono tabular-nums">{totalComments}</p>
-                  <span className="text-[11px] text-slate-500">Con jerarquía e hilos</span>
+                  <p className="text-2xl font-extrabold text-[#0369A1] mt-1 font-mono tabular-nums">
+                    {totalComments}
+                  </p>
+                  <span className="text-[11px] text-slate-500 font-mono tabular-nums">
+                    Posts: {organicCommentsTotal} · Ads: {adCommentsTotal}
+                  </span>
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-[#0B0F19] text-[#21B6EA] flex items-center justify-center">
-                  <MessageSquare className="w-5 h-5" />
+                <div className="w-10 h-10 rounded-xl bg-[#E8F8FE] text-[#0369A1] border border-[#21B6EA]/30 flex items-center justify-center shrink-0">
+                  <MessageSquare className="w-5 h-5 text-[#21B6EA]" />
                 </div>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
-                    Última Sincronización
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider block">
+                    Último Sync (BD)
                   </span>
-                  <p className="text-sm font-bold text-[#0B0F19] mt-2 truncate font-mono tabular-nums">
-                    {lastSyncResult?.finished_at
-                      ? new Date(lastSyncResult.finished_at).toLocaleTimeString('es-ES', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })
-                      : 'Pendiente'}
-                  </p>
-                  <span className="text-[11px] text-emerald-700 font-semibold flex items-center gap-1 mt-0.5">
-                    {lastSyncResult ? 'Delta sincronizado' : 'Esperando primera sinc.'}
+                  <div className="mt-1.5 flex items-center gap-1.5">
+                    <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase border ${syncStatusBadge.className}`}>
+                      {syncStatusBadge.label}
+                    </span>
+                  </div>
+                  <span
+                    className="text-[10px] text-slate-500 font-mono tabular-nums block truncate mt-1"
+                    title={latestSyncLog?.started_at ? formatToGmtMinus5(latestSyncLog.started_at) : undefined}
+                  >
+                    {latestSyncLog?.finished_at || latestSyncLog?.started_at
+                      ? formatToGmtMinus5(latestSyncLog.finished_at || latestSyncLog.started_at)
+                      : 'sync_process_logs vacío'}
                   </span>
                 </div>
-                <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200/70 flex items-center justify-center">
+                <div className="w-10 h-10 rounded-xl bg-[#1E293B] text-[#21B6EA] flex items-center justify-center shrink-0">
                   <Clock className="w-5 h-5" />
-                </div>
-              </div>
-
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] font-bold uppercase text-slate-500 tracking-wider">
-                    Estado de Conexión
-                  </span>
-                  <p className="text-sm font-bold text-[#0B0F19] mt-2 flex items-center gap-1.5">
-                    {isMetaConfigured ? (
-                      <span className="text-emerald-700">Meta Conectado</span>
-                    ) : (
-                      <span className="text-amber-700">Falta Token</span>
-                    )}
-                  </p>
-                  <span className="text-[11px] text-slate-500 font-mono">Graph API v26.0</span>
-                </div>
-                <div className="w-10 h-10 rounded-xl bg-[#1E293B] text-[#21B6EA] flex items-center justify-center">
-                  <BarChart3 className="w-5 h-5" />
                 </div>
               </div>
             </div>
 
-            {/* Search and Filters toolbar */}
-            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs mb-6 flex flex-col sm:flex-row gap-3 items-center justify-between">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  placeholder="Buscar en el contenido o ID..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="w-full pl-9 pr-4 py-2 bg-[#F4F8FB] border border-slate-200 rounded-xl text-xs sm:text-sm text-[#0B0F19] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#21B6EA] focus:border-[#21B6EA]"
-                />
+            {/* Resumen de meta_post_comment_distribution por grupo (Posts vs. Anuncios) */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-6">
+              <GroupDistributionSummary
+                title="Posts (Orgánicos)"
+                variant="organic"
+                count={organicPosts.length}
+                commentsCount={organicPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0)}
+                distribution={organicDistSummary}
+                compact
+              />
+              <GroupDistributionSummary
+                title="Anuncios (Ads)"
+                variant="ad"
+                count={adPosts.length}
+                promotedCount={promotedAdsCount}
+                commentsCount={adPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0)}
+                distribution={adDistSummary}
+                compact
+              />
+            </div>
+
+            {/* Search, View Mode Selector & Filters toolbar */}
+            <div className="bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs mb-6 space-y-3">
+              {/* Row 1: Search + View Mode Segmented Control + Action buttons */}
+              <div className="flex flex-col xl:flex-row gap-3 items-stretch xl:items-center justify-between">
+                <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
+                  <div className="relative w-full sm:w-72">
+                    <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      placeholder="Buscar por meta_post_id o mensaje..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="w-full pl-9 pr-4 py-2 bg-[#F4F8FB] border border-slate-200 rounded-xl text-xs sm:text-sm text-[#0B0F19] placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#21B6EA] focus:border-[#21B6EA]"
+                    />
+                  </div>
+
+                  {/* Selector de modo: Agrupado, Todos, Solo Posts, Solo Anuncios */}
+                  <div
+                    className="inline-flex items-center bg-[#F4F8FB] border border-slate-200 p-1 rounded-xl text-xs font-semibold overflow-x-auto shrink-0"
+                    role="tablist"
+                    aria-label="Modo de visualización"
+                  >
+                    {[
+                      { id: 'grouped' as PostViewMode, label: 'Agrupado', count: filteredPosts.length },
+                      { id: 'all' as PostViewMode, label: 'Todos', count: filteredPosts.length },
+                      { id: 'posts' as PostViewMode, label: 'Solo Posts', count: organicPosts.length },
+                      { id: 'ads' as PostViewMode, label: 'Solo Anuncios', count: adPosts.length },
+                    ].map((mode) => (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={viewMode === mode.id}
+                        onClick={() => setViewMode(mode.id)}
+                        className={`px-2.5 py-1.5 rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+                          viewMode === mode.id
+                            ? 'bg-[#0B0F19] text-white shadow-2xs font-bold'
+                            : 'text-slate-600 hover:text-[#0B0F19] hover:bg-white/70'
+                        }`}
+                      >
+                        <span>{mode.label}</span>
+                        <span
+                          className={`text-[10px] font-mono tabular-nums ${
+                            viewMode === mode.id ? 'text-[#21B6EA]' : 'text-slate-400'
+                          }`}
+                        >
+                          {mode.count}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 justify-end">
+                  {/* Layout toggle: Tarjetas vs Tabla */}
+                  <div className="inline-flex items-center bg-[#F4F8FB] border border-slate-200 p-0.5 rounded-xl text-xs shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setDisplayLayout('cards')}
+                      className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                        displayLayout === 'cards'
+                          ? 'bg-white text-[#0B0F19] shadow-2xs'
+                          : 'text-slate-500 hover:text-[#0B0F19]'
+                      }`}
+                      title="Vista en tarjetas"
+                    >
+                      <LayoutGrid className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDisplayLayout('table')}
+                      className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                        displayLayout === 'table'
+                          ? 'bg-white text-[#0B0F19] shadow-2xs'
+                          : 'text-slate-500 hover:text-[#0B0F19]'
+                      }`}
+                      title="Vista en tabla"
+                    >
+                      <Table2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('reports')}
+                    className="px-3 py-2 bg-[#E8F8FE] hover:bg-[#21B6EA]/25 text-[#0369A1] border border-[#21B6EA]/40 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                    title="Ver Dashboard y Reporte de Sentimiento IA"
+                  >
+                    <BarChart3 className="w-3.5 h-3.5 text-[#21B6EA]" />
+                    <span className="hidden sm:inline">Ver Reporte IA</span>
+                    <span className="sm:hidden">Reporte</span>
+                  </button>
+
+                  <div
+                    className="flex items-center gap-1.5 bg-[#F4F8FB] border border-slate-200 px-2.5 py-1.5 rounded-xl text-xs"
+                    title="Filtro de comentarios al analizar con IA"
+                  >
+                    <select
+                      value={aiDateFilter}
+                      onChange={(e) => setAiDateFilter(e.target.value as '1year' | 'all')}
+                      className="bg-transparent text-[#0B0F19] font-semibold text-xs focus:outline-none cursor-pointer"
+                    >
+                      <option value="1year">Último año</option>
+                      <option value="all">Todo el historial</option>
+                    </select>
+                  </div>
+
+                  <button
+                    id="btn-analyze-ai-toolbar"
+                    onClick={() => handleAnalyzeAi(false)}
+                    disabled={isAnalyzingAi || isSyncing}
+                    className="px-3.5 py-2 bg-[#0B0F19] hover:bg-[#1E293B] disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer shrink-0 whitespace-nowrap"
+                    title="Analizar comentarios pendientes con Inteligencia Artificial"
+                  >
+                    <Sparkles className={`w-3.5 h-3.5 text-[#21B6EA] ${isAnalyzingAi ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">
+                      {isAnalyzingAi ? 'Analizando...' : 'Analizar con IA'}
+                    </span>
+                  </button>
+
+                  <button
+                    id="btn-refresh-db-toolbar"
+                    onClick={handleRefreshFromDb}
+                    disabled={isLoading || isRefreshingDb}
+                    className="px-3 py-2 bg-white hover:bg-[#F4F8FB] text-[#1E293B] border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-50 whitespace-nowrap"
+                    title="Recargar datos cruzados desde Supabase"
+                  >
+                    <Database className={`w-3.5 h-3.5 text-[#0369A1] ${isRefreshingDb || isLoading ? 'animate-spin text-[#21B6EA]' : ''}`} />
+                    <span className="hidden sm:inline">
+                      {isRefreshingDb || isLoading ? 'Recargando...' : 'Refrescar BD'}
+                    </span>
+                  </button>
+                </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
-                <Filter className="w-4 h-4 text-slate-400" />
+              {/* Row 2: Filters (client_id, source_type, sentiment_level, interest_level, priority_level, sort) */}
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+                  <Filter className="w-3.5 h-3.5" />
+                  Filtros:
+                </span>
+
+                {/* Empresa / client_id desde public.companies */}
+                <div className="inline-flex items-center gap-1 bg-[#F4F8FB] border border-slate-200 rounded-xl px-2 py-1.5">
+                  <Building2 className="w-3.5 h-3.5 text-[#0369A1] shrink-0" />
+                  <select
+                    aria-label="Filtrar por empresa"
+                    value={selectedClientId === 'all' ? 'all' : String(selectedClientId)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedClientId(val === 'all' ? 'all' : Number(val));
+                    }}
+                    className="bg-transparent text-[#0B0F19] text-xs font-semibold focus:outline-none cursor-pointer max-w-[180px]"
+                  >
+                    <option value="all">Todas las empresas</option>
+                    {companiesList.length > 0 ? (
+                      companiesList.map((c) => (
+                        <option key={c.client_id} value={String(c.client_id)}>
+                          {c.name} (ID {c.client_id})
+                        </option>
+                      ))
+                    ) : (
+                      <option value={String(activeCompanyClientId)}>
+                        {company?.name || `Empresa ${activeCompanyClientId}`} (ID {activeCompanyClientId})
+                      </option>
+                    )}
+                  </select>
+                </div>
+
+                {/* source_type */}
                 <select
+                  aria-label="Filtrar por source_type"
+                  value={sourceTypeFilter}
+                  onChange={(e) => setSourceTypeFilter(e.target.value)}
+                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-1.5 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer"
+                >
+                  <option value="all">Tipo: Todos</option>
+                  <option value="organic">Post (organic)</option>
+                  <option value="ad_post">Anuncio (ad_post)</option>
+                  <option value="promoted">Promocionados</option>
+                  {extraSourceTypes.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+
+                {/* sentiment_level */}
+                <select
+                  aria-label="Filtrar por sentiment_level"
+                  value={sentimentFilter}
+                  onChange={(e) => setSentimentFilter(e.target.value)}
+                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-1.5 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer"
+                >
+                  <option value="all">Sentimiento: Todos</option>
+                  {SENTIMENT_ORDER.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+
+                {/* interest_level */}
+                <select
+                  aria-label="Filtrar por interest_level"
+                  value={interestFilter}
+                  onChange={(e) => setInterestFilter(e.target.value)}
+                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-1.5 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer"
+                >
+                  <option value="all">Interés: Todos</option>
+                  {INTEREST_ORDER.map((i) => (
+                    <option key={i} value={i}>
+                      {i}
+                    </option>
+                  ))}
+                </select>
+
+                {/* priority_level */}
+                <select
+                  aria-label="Filtrar por priority_level"
+                  value={priorityFilter}
+                  onChange={(e) => setPriorityFilter(e.target.value)}
+                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-1.5 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer"
+                >
+                  <option value="all">Prioridad: Todas</option>
+                  {PRIORITY_ORDER.map((pr) => (
+                    <option key={pr} value={pr}>
+                      {pr}
+                    </option>
+                  ))}
+                </select>
+
+                {/* Sort */}
+                <select
+                  aria-label="Ordenar publicaciones"
                   value={filterSort}
-                  onChange={(e) => setFilterSort(e.target.value as any)}
-                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-2 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer"
+                  onChange={(e) => setFilterSort(e.target.value as 'recent' | 'comments' | 'updated')}
+                  className="bg-[#F4F8FB] border border-slate-200 text-[#1E293B] text-xs font-semibold rounded-xl px-2.5 py-1.5 focus:ring-2 focus:ring-[#21B6EA] cursor-pointer ml-auto"
                 >
                   <option value="recent">Más recientes</option>
                   <option value="comments">Más comentadas</option>
                   <option value="updated">Actualizadas recientemente</option>
                 </select>
 
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('reports')}
-                  className="px-3 py-2 bg-[#E8F8FE] hover:bg-[#21B6EA]/25 text-[#0369A1] border border-[#21B6EA]/40 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 whitespace-nowrap"
-                  title="Ver Dashboard y Reporte de Sentimiento IA"
-                >
-                  <BarChart3 className="w-3.5 h-3.5 text-[#21B6EA]" />
-                  <span className="hidden sm:inline">Ver Reporte IA</span>
-                  <span className="sm:hidden">Reporte</span>
-                </button>
-
-                {/* Selector de Filtro de Tiempo para Análisis IA (Último año por defecto) */}
-                <div
-                  className="flex items-center gap-1.5 bg-[#F4F8FB] border border-slate-200 px-2.5 py-1.5 rounded-xl text-xs"
-                  title="Filtro de comentarios al analizar con IA: Por defecto evalúa los comentarios del último año"
-                >
-                  <span className="text-[10px] uppercase font-bold text-[#0369A1] hidden xl:inline">
-                    Filtro IA:
-                  </span>
-                  <select
-                    value={aiDateFilter}
-                    onChange={(e) => setAiDateFilter(e.target.value as '1year' | 'all')}
-                    className="bg-transparent text-[#0B0F19] font-semibold text-xs focus:outline-none cursor-pointer"
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl cursor-pointer transition-colors"
                   >
-                    <option value="1year">Último año (por defecto)</option>
-                    <option value="all">Todo el historial</option>
-                  </select>
-                </div>
-
-                <button
-                  id="btn-analyze-ai-toolbar"
-                  onClick={() => handleAnalyzeAi(false)}
-                  disabled={isAnalyzingAi || isSyncing}
-                  className="px-3.5 py-2 bg-[#0B0F19] hover:bg-[#1E293B] disabled:opacity-50 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer shrink-0 whitespace-nowrap"
-                  title="Analizar comentarios pendientes con Inteligencia Artificial (filtro por defecto: último año)"
-                >
-                  <Sparkles className={`w-3.5 h-3.5 text-[#21B6EA] ${isAnalyzingAi ? 'animate-spin' : ''}`} />
-                  <span className="hidden sm:inline">
-                    {isAnalyzingAi ? 'Analizando con IA...' : 'Analizar con IA'}
-                  </span>
-                </button>
-
-                <button
-                  id="btn-refresh-db-toolbar"
-                  onClick={handleRefreshFromDb}
-                  disabled={isLoading || isRefreshingDb}
-                  className="px-3 py-2 bg-white hover:bg-[#F4F8FB] text-[#1E293B] border border-slate-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 disabled:opacity-50 whitespace-nowrap"
-                  title="Recargar publicaciones y comentarios actualizados directamente desde la base de datos (PostgreSQL/Supabase)"
-                >
-                  <Database className={`w-3.5 h-3.5 text-[#0369A1] ${isRefreshingDb || isLoading ? 'animate-spin text-[#21B6EA]' : ''}`} />
-                  <span className="hidden sm:inline">
-                    {isRefreshingDb || isLoading ? 'Recargando BD...' : 'Refrescar desde BD'}
-                  </span>
-                  <span className="sm:hidden">
-                    {isRefreshingDb || isLoading ? 'BD...' : 'Refrescar BD'}
-                  </span>
-                </button>
+                    <RotateCcw className="w-3 h-3" />
+                    Limpiar
+                  </button>
+                )}
               </div>
             </div>
 
-            {/* Posts Grid */}
+            {/* Posts & Ads View Content */}
             {isLoading ? (
               <div className="py-20 text-center flex flex-col items-center justify-center">
                 <RefreshCw className="w-8 h-8 text-[#21B6EA] animate-spin mb-3" />
-                <p className="text-sm font-semibold text-[#0B0F19]">Cargando publicaciones de la empresa...</p>
-                <p className="text-xs text-slate-500 mt-1">Consultando publicaciones guardadas...</p>
+                <p className="text-sm font-semibold text-[#0B0F19]">Cargando Posts y Anuncios...</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  Cruzando meta_posts, meta_comments, distribución, empresas y logs de sync...
+                </p>
               </div>
             ) : filteredPosts.length === 0 ? (
               <div className="bg-white rounded-2xl border border-dashed border-slate-300 p-8 sm:p-12 text-center max-w-lg mx-auto">
                 <div className="w-12 h-12 rounded-2xl bg-[#0B0F19] text-[#21B6EA] flex items-center justify-center mx-auto mb-4">
                   <Layers className="w-6 h-6" />
                 </div>
-                <h3 className="text-base font-bold text-[#0B0F19]">No hay publicaciones para mostrar</h3>
+                <h3 className="text-base font-bold text-[#0B0F19]">No hay registros para mostrar</h3>
                 <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
-                  {searchQuery
-                    ? 'No se encontraron resultados con ese criterio de búsqueda.'
+                  {hasActiveFilters
+                    ? 'No se encontraron Posts ni Anuncios que coincidan con los filtros seleccionados.'
                     : 'Inicia la sincronización para descargar las publicaciones y comentarios de Facebook.'}
                 </p>
 
                 <div className="mt-6 flex flex-col sm:flex-row items-center justify-center gap-3">
+                  {hasActiveFilters && (
+                    <button
+                      onClick={resetFilters}
+                      className="w-full sm:w-auto px-4 py-2.5 bg-[#0B0F19] hover:bg-[#1E293B] text-white rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-[#21B6EA]" />
+                      <span>Restablecer filtros</span>
+                    </button>
+                  )}
                   <button
                     onClick={handleSync}
                     disabled={isSyncing}
@@ -937,31 +1350,112 @@ export const DashboardView: React.FC = () => {
                     <Sparkles className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                     <span>{isSyncing ? 'Sincronizando con IA...' : 'Sincronizar Meta con IA'}</span>
                   </button>
-                  <button
-                    onClick={() => setActiveTab('config')}
-                    className="w-full sm:w-auto px-4 py-2.5 border border-slate-200 hover:bg-[#F4F8FB] text-[#1E293B] rounded-xl text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
-                  >
-                    <Sliders className="w-3.5 h-3.5 text-slate-500" />
-                    <span>Configuración</span>
-                  </button>
                 </div>
               </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                {filteredPosts.map((post) => (
-                  <PostCard
-                    key={post.meta_post_id || post.id}
-                    post={post}
-                    onSelect={(p) => setSelectedPost(p)}
-                    onRefreshPostAi={handleRefreshPostAi}
-                    isRefreshing={refreshingPostId === (post.id || post.meta_post_id)}
-                    onRefreshPostDb={handleRefreshSinglePostDb}
-                    isRefreshingDb={refreshingDbPostId === (post.id || post.meta_post_id)}
-                    pageInfo={pageInfo}
-                    companyName={company?.name}
-                  />
-                ))}
+            ) : viewMode === 'grouped' ? (
+              <div className="space-y-8">
+                {/* BLOQUE 1: POSTS (Orgánicos) */}
+                <section aria-labelledby="section-organic-posts" className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-slate-200 rounded-2xl px-5 py-3.5 shadow-2xs">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-700 border border-emerald-200 flex items-center justify-center shrink-0">
+                        <FileText className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 id="section-organic-posts" className="text-sm sm:text-base font-extrabold text-[#0B0F19] flex items-center gap-2">
+                          <span>Posts</span>
+                          <span className="text-xs font-mono tabular-nums text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                            {organicPosts.length}
+                          </span>
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Publicaciones orgánicas (<code className="font-mono">source_type = organic</code> o sin pauta)
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                      <span className="bg-[#F4F8FB] px-2.5 py-1 rounded-lg border border-slate-200 text-[#1E293B]">
+                        <strong className="text-[#0B0F19]">
+                          {organicPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0)}
+                        </strong>{' '}
+                        comentarios
+                      </span>
+                    </div>
+                  </div>
+
+                  {organicPosts.length === 0 ? (
+                    <div className="bg-white/70 border border-dashed border-slate-300 rounded-2xl p-6 text-center text-xs text-slate-500">
+                      No hay Posts orgánicos con los filtros actuales.
+                    </div>
+                  ) : (
+                    renderPostCollection(organicPosts)
+                  )}
+                </section>
+
+                {/* BLOQUE 2: ANUNCIOS (Ads) */}
+                <section aria-labelledby="section-ad-posts" className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-3 bg-white border border-[#21B6EA]/45 rounded-2xl px-5 py-3.5 shadow-2xs">
+                    <div className="flex items-center gap-3">
+                      <div className="w-9 h-9 rounded-xl bg-[#0B0F19] text-[#21B6EA] flex items-center justify-center shrink-0">
+                        <Megaphone className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 id="section-ad-posts" className="text-sm sm:text-base font-extrabold text-[#0B0F19] flex flex-wrap items-center gap-2">
+                          <span>Anuncios</span>
+                          <span className="text-xs font-mono tabular-nums text-[#21B6EA] bg-[#0B0F19] px-2 py-0.5 rounded-md">
+                            {adPosts.length}
+                          </span>
+                          {promotedAdsCount > 0 && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold bg-amber-100 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-md uppercase">
+                              <TrendingUp className="w-3 h-3" />
+                              {promotedAdsCount} Promocionado{promotedAdsCount === 1 ? '' : 's'}
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Publicaciones con <code className="font-mono">source_type = ad_post</code> o metadata de pauta (<code className="font-mono">_ad_id</code> / <code className="font-mono">_effective_object_story_id</code> / <code className="font-mono">_ads</code>)
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 text-xs font-mono tabular-nums">
+                      <span className="bg-[#E8F8FE] px-2.5 py-1 rounded-lg border border-[#21B6EA]/30 text-[#0369A1]">
+                        <strong className="text-[#0B0F19]">
+                          {adPosts.reduce((acc, p) => acc + (p.comments_count || 0), 0)}
+                        </strong>{' '}
+                        comentarios
+                      </span>
+                    </div>
+                  </div>
+
+                  {adPosts.length === 0 ? (
+                    <div className="bg-white/70 border border-dashed border-slate-300 rounded-2xl p-6 text-center text-xs text-slate-500">
+                      No hay Anuncios con los filtros actuales.
+                    </div>
+                  ) : (
+                    renderPostCollection(adPosts)
+                  )}
+                </section>
               </div>
+            ) : viewMode === 'posts' ? (
+              organicPosts.length === 0 ? (
+                <div className="bg-white border border-dashed border-slate-300 rounded-2xl p-10 text-center text-xs text-slate-500">
+                  No hay Posts orgánicos que coincidan con los filtros actuales.
+                </div>
+              ) : (
+                renderPostCollection(organicPosts)
+              )
+            ) : viewMode === 'ads' ? (
+              adPosts.length === 0 ? (
+                <div className="bg-white border border-dashed border-slate-300 rounded-2xl p-10 text-center text-xs text-slate-500">
+                  No hay Anuncios que coincidan con los filtros actuales.
+                </div>
+              ) : (
+                renderPostCollection(adPosts)
+              )
+            ) : (
+              renderPostCollection(filteredPosts)
             )}
           </>
         )}
@@ -1008,15 +1502,15 @@ export const DashboardView: React.FC = () => {
       {/* Modals */}
       <PostDetailModal
         post={selectedPost}
-        clientId={clientId}
+        clientId={selectedPost?.client_id ? Number(selectedPost.client_id) : clientId}
         onClose={() => setSelectedPost(null)}
         onSyncPostComments={handleSyncSinglePostComments}
         onAnalyzePostAi={handleAnalyzeSinglePostAi}
         onPostUpdated={loadPosts}
         onRefreshPostDb={handleRefreshSinglePostDb}
         isRefreshingDb={Boolean(selectedPost && refreshingDbPostId === (selectedPost.id || selectedPost.meta_post_id))}
-        pageInfo={pageInfo}
-        companyName={company?.name}
+        pageInfo={isMultiCompany ? null : pageInfo}
+        companyName={selectedPost?.company_name || company?.name}
       />
 
       <SyncLogsModal
